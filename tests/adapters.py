@@ -11,6 +11,15 @@ from torch import Tensor
 
 from cs336_basics.bpe.tokenizer import Tokenizer
 from cs336_basics.bpe.train_bpe import quick_train_bpe
+from cs336_basics.nn.embedding import Embedding
+from cs336_basics.nn.linear import Linear
+from cs336_basics.nn.multihead_self_attention import MultiheadSelfAttention
+from cs336_basics.nn.nn_utils import silu, softmax, scaled_dot_product_attention
+from cs336_basics.nn.positionwise_feedforward import PositionwiseFeedForward
+from cs336_basics.nn.rmsnorm import RMSNorm
+from cs336_basics.nn.rope import RoPE
+from cs336_basics.nn.transformer_block import TransformerBlock
+from cs336_basics.nn.transformer_lm import TransformerLM
 
 
 def run_linear(
@@ -32,7 +41,9 @@ def run_linear(
         Float[Tensor, "... d_out"]: The transformed output of your linear module.
     """
 
-    raise NotImplementedError
+    layer = Linear(in_features=d_in, out_features=d_out, dtype=in_features.dtype, device=in_features.device)
+    layer.reset_parameters_with_given_weights(weights)
+    return layer(in_features)
 
 
 def run_embedding(
@@ -54,7 +65,9 @@ def run_embedding(
         Float[Tensor, "... d_model"]: Batch of embeddings returned by your Embedding layer.
     """
 
-    raise NotImplementedError
+    layer = Embedding(num_embeddings=vocab_size, embedding_dim=d_model, device=weights.device, dtype=weights.dtype)
+    layer.reset_parameters_with_given_weights(weights)
+    return layer(token_ids)
 
 
 def run_swiglu(
@@ -86,7 +99,9 @@ def run_swiglu(
     # swiglu.w1.weight.data = w1_weight
     # swiglu.w2.weight.data = w2_weight
     # swiglu.w3.weight.data = w3_weight
-    raise NotImplementedError
+    layer = PositionwiseFeedForward(d_model, d_ff, device=in_features.device, dtype=in_features.dtype)
+    layer.reset_parameters_with_given_weights(w1_weight, w2_weight, w3_weight)
+    return layer(in_features)
 
 
 def run_scaled_dot_product_attention(
@@ -107,7 +122,7 @@ def run_scaled_dot_product_attention(
     Returns:
         Float[Tensor, " ... queries d_v"]: Output of SDPA
     """
-    raise NotImplementedError
+    return scaled_dot_product_attention(Q, K, V, mask)
 
 
 def run_multihead_self_attention(
@@ -141,7 +156,11 @@ def run_multihead_self_attention(
         Float[Tensor, " ... sequence_length d_model"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    layer = MultiheadSelfAttention(
+        d_model=d_model, num_heads=num_heads, rope=None, device=in_features.device, dtype=in_features.dtype
+    )
+    layer.reset_parameters_with_given_weights(q_proj_weight, k_proj_weight, v_proj_weight, o_proj_weight)
+    return layer(in_features, token_positions=None)
 
 
 def run_multihead_self_attention_with_rope(
@@ -181,7 +200,13 @@ def run_multihead_self_attention_with_rope(
         Float[Tensor, " ... sequence_length d_model"]: Tensor with the output of running your optimized, batched multi-headed attention
         implementation with the given QKV projection weights and input features.
     """
-    raise NotImplementedError
+    d_k = d_model // num_heads
+    rope = RoPE(theta=theta, d_k=d_k, max_seq_len=max_seq_len, device=in_features.device)
+    layer = MultiheadSelfAttention(
+        d_model=d_model, num_heads=num_heads, rope=rope, device=in_features.device, dtype=in_features.dtype
+    )
+    layer.reset_parameters_with_given_weights(q_proj_weight, k_proj_weight, v_proj_weight, o_proj_weight)
+    return layer(in_features, token_positions=token_positions)
 
 
 def run_rope(
@@ -203,7 +228,8 @@ def run_rope(
     Returns:
         Float[Tensor, " ... sequence_length d_k"]: Tensor with RoPEd input.
     """
-    raise NotImplementedError
+    rope = RoPE(theta=theta, d_k=d_k, max_seq_len=max_seq_len, device=in_query_or_key.device)
+    return rope(in_query_or_key, token_positions)
 
 
 def run_transformer_block(
@@ -276,7 +302,10 @@ def run_transformer_block(
         Float[Tensor, "batch sequence_length d_model"] Tensor with the output of
         running the Transformer block on the input features while using RoPE.
     """
-    raise NotImplementedError
+    rope = RoPE(theta=theta, d_k=d_model // num_heads, max_seq_len=max_seq_len, device=in_features.device)
+    block = TransformerBlock(d_model, num_heads, d_ff, rope=rope, device=in_features.device, dtype=in_features.dtype)
+    block.load_state_dict(weights)
+    return block(in_features)
 
 
 def run_transformer_lm(
@@ -358,7 +387,19 @@ def run_transformer_lm(
         Float[Tensor, "batch_size sequence_length vocab_size"]: Tensor with the predicted unnormalized
         next-word distribution for each token.
     """
-    raise NotImplementedError
+    lm = TransformerLM(
+        vocab_size=vocab_size,
+        context_length=context_length,
+        num_layers=num_layers,
+        d_model=d_model,
+        num_heads=num_heads,
+        d_ff=d_ff,
+        theta=rope_theta,
+        device=in_indices.device,
+        dtype=weights["layers.0.attn.q_proj.weight"].dtype,
+    )
+    lm.load_state_dict(weights)
+    return lm(in_indices)
 
 
 def run_rmsnorm(
@@ -381,7 +422,9 @@ def run_rmsnorm(
         Float[Tensor,"... d_model"]: Tensor of with the same shape as `in_features` with the output of running
         RMSNorm of the `in_features`.
     """
-    raise NotImplementedError
+    layer = RMSNorm(d_model, eps, device=weights.device, dtype=weights.dtype)
+    layer.reset_parameters_with_given_weights(weights)
+    return layer(in_features)
 
 
 def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
@@ -395,7 +438,7 @@ def run_silu(in_features: Float[Tensor, " ..."]) -> Float[Tensor, " ..."]:
         Float[Tensor,"..."]: of with the same shape as `in_features` with the output of applying
         SiLU to each element.
     """
-    raise NotImplementedError
+    return silu(in_features)
 
 
 def run_get_batch(
@@ -434,7 +477,7 @@ def run_softmax(in_features: Float[Tensor, " ..."], dim: int) -> Float[Tensor, "
         Float[Tensor, "..."]: Tensor of with the same shape as `in_features` with the output of
         softmax normalizing the specified `dim`.
     """
-    raise NotImplementedError
+    return softmax(in_features, dim=dim)
 
 
 def run_cross_entropy(

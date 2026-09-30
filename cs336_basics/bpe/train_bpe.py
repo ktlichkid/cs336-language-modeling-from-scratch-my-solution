@@ -39,9 +39,8 @@ def quick_train_bpe(
             pair_index.update_word(word_id, old_word, new_word, word_count)
             word_store.update_word(word_id, new_word)
 
-
     for special_token in special_tokens:
-        vocab[current_vocab_size] = special_token.encode('utf-8')
+        vocab[current_vocab_size] = special_token.encode("utf-8")
         current_vocab_size += 1
 
     return vocab, all_merges

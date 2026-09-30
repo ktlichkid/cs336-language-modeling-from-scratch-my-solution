@@ -1,16 +1,8 @@
-
 class WordStore:
-
     def __init__(self, pretoken_counts: dict[tuple[bytes, ...], int]):
-        self.word = {
-            word_id: words
-            for word_id, words in enumerate(pretoken_counts)
-        }
+        self.word = {word_id: words for word_id, words in enumerate(pretoken_counts)}
 
-        self.word_counts = {
-            word_id: count
-            for word_id, (_, count) in enumerate(pretoken_counts.items())
-        }
+        self.word_counts = {word_id: count for word_id, (_, count) in enumerate(pretoken_counts.items())}
 
     def get_word(self, word_id: int) -> tuple[bytes, ...]:
         return self.word[word_id]
@@ -23,4 +15,3 @@ class WordStore:
 
     def ids(self):
         return self.word.keys()
-

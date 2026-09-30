@@ -1,7 +1,7 @@
 import os
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
-from typing import Iterator
+from collections.abc import Iterator
 
 import regex as re
 
@@ -15,7 +15,7 @@ NUM_PROCESSES = 20
 def pretokenize(input_path: str | os.PathLike, special_tokens: list[str]) -> dict[tuple[bytes, ...], int]:
     # Pretokenize for training, parallelized
     with open(input_path, "rb") as f:
-        boundaries = find_chunk_boundaries(f, NUM_PROCESSES, "<|endoftext|>".encode("utf-8"))
+        boundaries = find_chunk_boundaries(f, NUM_PROCESSES, b"<|endoftext|>")
 
         pretoken_counts = Counter()
         with ProcessPoolExecutor(max_workers=NUM_PROCESSES) as executor:

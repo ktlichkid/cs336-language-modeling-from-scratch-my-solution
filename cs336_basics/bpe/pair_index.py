@@ -4,6 +4,7 @@ from collections import defaultdict, Counter
 from cs336_basics.bpe.word_store import WordStore
 from cs336_basics.bpe.word_utils import get_all_pair_counts
 
+
 class ReversePair:
     def __init__(self, pair: tuple[bytes, bytes]):
         self.pair = pair
@@ -13,7 +14,6 @@ class ReversePair:
 
 
 class PairIndex:
-
     def __init__(self, word_store: WordStore):
         self.pair_count = Counter()
         self.pair_words: dict[tuple[bytes, bytes], set[int]] = defaultdict(set)

@@ -49,6 +49,7 @@ line-length = 120
 dev = [
     "ipykernel>=7.3.0",
     "notebook>=7.6.2",
+    "pre-commit>=4.3.0",
 ]
 
 [tool.ruff.lint]

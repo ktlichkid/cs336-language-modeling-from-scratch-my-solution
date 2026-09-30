@@ -9,14 +9,14 @@ def get_all_pair_counts(word: tuple[bytes, ...]) -> Counter:
     return result
 
 
-def merge_byte_pairs(t:tuple[bytes, ...], old:tuple[bytes, bytes], new:bytes)->tuple:
+def merge_byte_pairs(t: tuple[bytes, ...], old: tuple[bytes, bytes], new: bytes) -> tuple:
 
     result = []
     i = 0
     n = len(old)
 
     while i < len(t):
-        if t[i:i+n] == old:
+        if t[i : i + n] == old:
             result.append(new)
             i += n
         else:

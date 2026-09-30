@@ -1,7 +1,7 @@
 import itertools
 import pickle
 from functools import lru_cache
-from typing import Iterable, Iterator
+from collections.abc import Iterable, Iterator
 
 
 from cs336_basics.bpe.pretokenize import pretokenize_text
@@ -12,14 +12,9 @@ class Tokenizer:
     def __init__(self, vocab: dict[int, bytes], merges: list[tuple[bytes, bytes]], special_tokens: list[str] | None):
         self.vocab = vocab
         self.merges = merges
-        self.merge_ranks = {
-            pair: rank
-            for rank, pair in enumerate(merges)
-        }
+        self.merge_ranks = {pair: rank for rank, pair in enumerate(merges)}
         self.special_tokens = special_tokens if special_tokens else []
-        self.token_to_index = {
-            token: index for index, token in vocab.items()
-        }
+        self.token_to_index = {token: index for index, token in vocab.items()}
 
         index = len(self.token_to_index)
         for special_token in self.special_tokens:
@@ -27,7 +22,6 @@ class Tokenizer:
                 self.vocab[index] = special_token.encode("utf-8")
                 self.token_to_index[special_token.encode("utf-8")] = index
                 index += 1
-
 
     @classmethod
     def from_files(cls, vocab_filepath, merges_filepath, special_tokens):
@@ -40,7 +34,6 @@ class Tokenizer:
             merges = pickle.load(f)
 
         return cls(vocab, merges, special_tokens)
-
 
     def encode(self, text: str) -> list[int]:
         result: list[int] = []
@@ -60,9 +53,9 @@ class Tokenizer:
 
     def decode(self, ids: list[int]) -> str:
         # should throw the error if illegal id in the input
-        return b''.join(self.vocab[key] for key in ids).decode("utf-8", errors="replace")
+        return b"".join(self.vocab[key] for key in ids).decode("utf-8", errors="replace")
 
-    @lru_cache(maxsize = 4096)
+    @lru_cache(maxsize=4096)
     def _word_to_tokens(self, word: tuple[bytes, ...]) -> tuple[int, ...]:
         result = []
 
@@ -74,11 +67,7 @@ class Tokenizer:
     def _apply_merges(self, word: tuple[bytes, ...]) -> tuple[bytes, ...]:
         while len(word) > 1:
             best_pair = min(
-                (
-                    pair
-                    for pair in itertools.pairwise(word)
-                    if pair in self.merge_ranks
-                ),
+                (pair for pair in itertools.pairwise(word) if pair in self.merge_ranks),
                 key=self.merge_ranks.__getitem__,
                 default=None,
             )
