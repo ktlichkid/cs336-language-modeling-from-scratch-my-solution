@@ -17,11 +17,13 @@ class RMSNorm(torch.nn.Module):
         self.d_model = d_model
         self.eps = eps
         self.device = device if device else torch.device("cpu")
-        self.dtype = dtype if dtype else torch.float16
+        self.dtype = dtype if dtype else torch.float32
 
         self.weight = torch.nn.Parameter(torch.ones(d_model, dtype=self.dtype).to(self.device), requires_grad=True)
 
     def forward(self, x: Shaped[Tensor, " ... {self.d_model}"]) -> Shaped[Tensor, " ... {self.d_model}"]:
+        # Mixed precision is already handled here: normalization statistics are
+        # computed in float32 and the result is returned in the input dtype.
         in_dtype = x.dtype
         x = x.to(torch.float32)
         squared_sum = reduce(x**2, "... d_model -> ... 1", "sum")

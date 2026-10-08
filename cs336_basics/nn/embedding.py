@@ -16,7 +16,7 @@ class Embedding(torch.nn.Module):
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
         self.device = device if device else torch.device("cpu")
-        self.dtype = dtype if dtype else torch.float16
+        self.dtype = dtype if dtype else torch.float32
 
         self.weight = torch.nn.Parameter(
             torch.empty(num_embeddings, embedding_dim, dtype=self.dtype).to(self.device), requires_grad=True

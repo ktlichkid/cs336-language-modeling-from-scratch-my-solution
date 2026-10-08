@@ -19,7 +19,7 @@ class Linear(torch.nn.Module):
         self.in_features = in_features
         self.out_features = out_features
         self.device = device if device else torch.device("cpu")
-        self.dtype = dtype if dtype else torch.float16
+        self.dtype = dtype if dtype else torch.float32
         self.weight = torch.nn.Parameter(
             torch.empty(out_features, in_features, dtype=self.dtype).to(self.device), requires_grad=True
         )

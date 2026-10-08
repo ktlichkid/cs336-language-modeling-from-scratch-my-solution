@@ -20,7 +20,7 @@ class TransformerBlock(torch.nn.Module):
     ):
         super().__init__()
         self.device = device if device else torch.device("cpu")
-        self.dtype = dtype if dtype else torch.float16
+        self.dtype = dtype if dtype else torch.float32
         self.d_model = d_model
         self.d_ff = d_ff
         self.num_heads = num_heads

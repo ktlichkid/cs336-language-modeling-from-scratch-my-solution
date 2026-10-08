@@ -30,6 +30,8 @@ class RoPE(torch.nn.Module):
         x: Shaped[Tensor, "... sequence_length {self.d_k}"],
         token_positions: Int[Tensor, "... sequence_length"],
     ) -> Shaped[Tensor, "... sequence_length {self.d_k}"]:
+        # Mixed precision is already handled here: rotations use float32 and
+        # the result is returned in the input dtype.
         out_type = x.dtype
         x = x.to(torch.float32)
 

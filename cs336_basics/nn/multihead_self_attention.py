@@ -26,7 +26,7 @@ class MultiheadSelfAttention(torch.nn.Module):
         self.rope = rope
 
         self.device = device if device else torch.device("cpu")
-        self.dtype = dtype if dtype else torch.float16
+        self.dtype = dtype if dtype else torch.float32
 
         self.q_proj = Linear(d_model, d_model, device=self.device, dtype=self.dtype)
         self.k_proj = Linear(d_model, d_model, device=self.device, dtype=self.dtype)

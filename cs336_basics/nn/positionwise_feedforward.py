@@ -21,7 +21,7 @@ class PositionwiseFeedForward(torch.nn.Module):
         self.d_model = d_model
         self.d_ff = round(d_model / 24) * 64 if not d_ff else d_ff
         self.device = device if device else torch.device("cpu")
-        self.dtype = dtype if dtype else torch.float16
+        self.dtype = dtype if dtype else torch.float32
 
         self.w1 = Linear(self.d_model, self.d_ff, self.device, self.dtype)
         self.w2 = Linear(self.d_ff, self.d_model, self.device, self.dtype)
