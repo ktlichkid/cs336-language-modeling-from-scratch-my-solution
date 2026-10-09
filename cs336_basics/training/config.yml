@@ -1,0 +1,37 @@
+data:
+  train_path: ./cs336_basics/bpe/result/tokenized/TinyStoriesV2-GPT4-train.uint16.bin
+  validation_path: ./cs336_basics/bpe/result/tokenized/TinyStoriesV2-GPT4-valid.uint16.bin
+  token_dtype: uint16
+  batch_size: 128
+  context_length: 256
+
+model:
+  vocab_size: 10000
+  num_layers: 4
+  d_model: 512
+  num_heads: 16
+  d_ff: 1344
+  theta: 10000
+  dtype: float32
+
+optimizer:
+  learning_rate: 1.0e-3
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  epsilon: 1.0e-8
+
+scheduler:
+  max_learning_rate: 1.0e-3
+  min_learning_rate: 1.0e-4
+  warmup_steps: 1000
+  cosine_cycle_steps: 10000
+
+training:
+  max_steps: 10000
+  seed: 42
+  gradient_clip_norm: 1.0
+  validation_interval: 100
+  checkpoint_interval: 2000
+
+wandb:
+  tags: [tinystories]

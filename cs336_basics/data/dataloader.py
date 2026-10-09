@@ -21,8 +21,6 @@ class DataLoader:
         self.context_length = context_length
         self.device = device
 
-        self.rng = np.random.default_rng(seed=42)  # TODO: enable global seeds to control randomness
-        self.random_rng = np.random.default_rng()
         self.starts = np.arange(
             0,
             len(dataset) - context_length,
@@ -36,7 +34,7 @@ class DataLoader:
     def __iter__(
         self,
     ) -> Iterator[tuple[Int[Tensor, "..."], Int[Tensor, "..."]]]:
-        self.rng.shuffle(self.starts)
+        np.random.shuffle(self.starts)
 
         for i in range(0, self.num_sequences, self.batch_size):
             batch_starts = self.starts[i : i + self.batch_size]
@@ -46,7 +44,7 @@ class DataLoader:
         self,
     ) -> tuple[Int[Tensor, "..."], Int[Tensor, "..."]]:
         num_possible_starts = len(self.dataset) - self.context_length
-        batch_starts = self.random_rng.integers(
+        batch_starts = np.random.randint(
             0,
             num_possible_starts,
             size=self.batch_size,
