@@ -18,12 +18,8 @@ class AdamW(Optimizer):
     def step(self, closure: Callable | None = None):
         loss = None if closure is None else closure()
 
-        # TODO(mixed-precision): For lower-precision parameters, convert
-        # gradients to float32 and keep the first/second moments and parameter
-        # update in float32. Use float32 master parameters (and copy the updated
-        # values back) to avoid losing small updates when casting to fp16/bf16.
-        # Integrate gradient unscaling/non-finite detection if fp16 loss scaling
-        # is enabled by the training loop.
+        # TODO(mixed-precision): In A2 we will enable mixed-precision; so technically at this stage only fp32 is supported,
+        # even though I allowed more dtypes in the API
         for group in self.param_groups:
             lr = group["lr"]
             beta_1 = group["beta_1"]

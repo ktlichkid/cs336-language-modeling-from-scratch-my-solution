@@ -14,9 +14,8 @@ def silu(x: Shaped[Tensor, "*shape"]) -> Shaped[Tensor, "*shape"]:
 
 
 def softmax(x: Shaped[Tensor, "*shape"], dim: int) -> Shaped[Tensor, "*shape"]:
-    # TODO(mixed-precision): When x is lower precision, perform the max,
-    # exponentiation, and reduction in float32, then cast the probabilities
-    # back to the input dtype.
+    # TODO(mixed-precision): In A2 we will enable mixed-precision; so technically at this stage only fp32 is supported,
+    # even though I allowed more dtypes in the API
 
     exp = torch.exp(x - x.amax(dim=dim, keepdim=True))
     return exp / torch.sum(exp, dim=dim, keepdim=True)
@@ -28,9 +27,8 @@ def scaled_dot_product_attention(
     value: Shaped[Tensor, "... keys d_v"],
     mask: Bool[Tensor, "... queries keys"] | None = None,
 ) -> Shaped[Tensor, "... queries d_v"]:
-    # TODO(mixed-precision): Keep the QK and probability-value contractions in
-    # low precision, but normalize the attention logits in float32 (via
-    # softmax) and cast the probabilities back before the value contraction.
+    # TODO(mixed-precision): In A2 we will enable mixed-precision; so technically at this stage only fp32 is supported,
+    # even though I allowed more dtypes in the API
     d_k = query.size(-1)
     logits = einsum(query, key, "... seq_q d_k, ... seq_k d_k -> ... seq_q seq_k") / (d_k**0.5)
     if mask is not None:
@@ -41,9 +39,8 @@ def scaled_dot_product_attention(
 
 
 def cross_entropy(logits: Shaped[Tensor, "... vocab"], labels: Shaped[Tensor, "..."]) -> Float[Tensor, ""]:
-    # TODO(mixed-precision): Upcast lower-precision logits before log-sum-exp
-    # and reduction. Keep the scalar loss in float32 rather than casting it
-    # back, so backward and loss scaling start from a stable value.
+    # TODO(mixed-precision): In A2 we will enable mixed-precision; so technically at this stage only fp32 is supported,
+    # even though I allowed more dtypes in the API
     logits = rearrange(logits, "... vocab -> (...) vocab")
     labels = rearrange(labels, "... -> (...)")
 
@@ -72,9 +69,8 @@ def learning_rate_schedule(
 def gradient_clipping(params: Iterable[torch.nn.Parameter], max_l2_norm: float):
     params = [p for p in params if p.grad is not None]
 
-    # TODO(mixed-precision): Accumulate the global gradient norm in float32.
-    # If loss scaling is used, unscale before computing this norm; apply the
-    # resulting scale factor to gradients in their original dtype.
+    # TODO(mixed-precision): In A2 we will enable mixed-precision; so technically at this stage only fp32 is supported,
+    # even though I allowed more dtypes in the API
     l2 = (sum((p.grad**2).sum() for p in params)) ** 0.5
 
     if l2 > max_l2_norm:

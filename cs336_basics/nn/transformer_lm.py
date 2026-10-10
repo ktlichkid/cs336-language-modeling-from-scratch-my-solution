@@ -26,6 +26,7 @@ class TransformerLM(torch.nn.Module):
 
         self.device = device if device else torch.device("cpu")
         self.dtype = dtype if dtype else torch.float32
+        self.context_length = context_length
 
         self.rope = RoPE(theta=theta, d_k=d_model // num_heads, max_seq_len=context_length, device=self.device)
         self.token_embeddings = Embedding(vocab_size, d_model, device=self.device, dtype=self.dtype)

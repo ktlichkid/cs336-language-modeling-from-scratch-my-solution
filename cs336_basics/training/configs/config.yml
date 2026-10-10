@@ -15,7 +15,6 @@ model:
   dtype: float32
 
 optimizer:
-  learning_rate: 1.0e-3
   weight_decay: 0.01
   betas: [0.9, 0.999]
   epsilon: 1.0e-8
@@ -31,7 +30,11 @@ training:
   seed: 42
   gradient_clip_norm: 1.0
   validation_interval: 100
-  checkpoint_interval: 2000
+  full_validation_interval: null
+  checkpoint_interval: null
 
 wandb:
-  tags: [tinystories]
+  project: cs336-assignment1
+  name: tinystories-baseline-10k
+  group: tinystories-baseline
+  tags: [tinystories, baseline]

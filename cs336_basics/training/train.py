@@ -1,20 +1,18 @@
 """
     uv run python -m cs336_basics.training.train \
-        --config cs336_basics/training/config.yml \
-        --device cuda:0 \
-        --checkpoint-dir cs336_basics/ckpt \
-        --wandb-project cs336-assignment1
+        --config cs336_basics/training/configs/config.yml \
+        --device cuda:0
 """
 
 import argparse
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import torch
 import wandb
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 from cs336_basics.data.dataloader import DataLoader
 from cs336_basics.nn.nn_utils import (
@@ -42,14 +40,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--config", type=Path, required=True, help="Path to the YAML training configuration.")
     parser.add_argument("--device", required=True, help="Training device (for example: cpu, cuda, or cuda:1).")
     parser.add_argument("--resume", type=Path, help="Checkpoint to resume model, optimizer, and step from.")
-    parser.add_argument("--checkpoint-dir", type=Path, required=True, help="Directory for saved checkpoints.")
-    parser.add_argument("--run-name", help="W&B run name.")
-    parser.add_argument("--wandb-project", required=True, help="W&B project name.")
-    parser.add_argument("--wandb-entity", help="W&B entity.")
     parser.add_argument(
-        "--wandb-mode",
-        choices=("online", "offline", "disabled"),
-        help="W&B mode. Use 'disabled' for a local smoke test.",
+        "--checkpoint-dir",
+        type=Path,
+        help="Directory for checkpoints when training.checkpoint_interval is enabled.",
     )
     return parser.parse_args(argv)
 
@@ -57,12 +51,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def train(
     config: dict[str, Any],
     device_name: str,
-    checkpoint_dir: Path,
-    wandb_project: str,
+    checkpoint_dir: Path | None = None,
     resume_from: Path | None = None,
-    run_name: str | None = None,
-    wandb_entity: str | None = None,
-    wandb_mode: Literal["online", "offline", "disabled"] | None = None,
 ) -> None:
     data_config = config["data"]
     model_config = config["model"]
@@ -104,7 +94,7 @@ def train(
     )
     optimizer = AdamW(
         model.parameters(),
-        lr=optimizer_config["learning_rate"],
+        lr=scheduler_config["max_learning_rate"],
         weight_decay=optimizer_config["weight_decay"],
         betas=tuple(optimizer_config["betas"]),
         eps=optimizer_config["epsilon"],
@@ -115,16 +105,18 @@ def train(
         step = load_checkpoint(resume_from, model, optimizer)
 
     max_steps = training_config["max_steps"]
-    if step > max_steps:
+    if step >= max_steps:
         raise ValueError(f"Checkpoint step ({step}) is greater than training.max_steps ({max_steps}).")
 
-    checkpoint_dir = checkpoint_dir.expanduser()
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_interval = training_config["checkpoint_interval"]
+    if checkpoint_interval is not None and checkpoint_dir is not None:
+        checkpoint_dir = checkpoint_dir.expanduser()
+
     run = wandb.init(
-        project=wandb_project,
-        entity=wandb_entity,
-        name=run_name,
-        mode=wandb_mode,
+        project=wandb_config["project"],
+        name=wandb_config["name"],
+        group=wandb_config["group"],
+        mode="online",
         tags=wandb_config["tags"],
         config=config,
         settings=wandb.Settings(silent=True),
@@ -134,7 +126,7 @@ def train(
         torch.cuda.reset_peak_memory_stats(device)
 
     train_iterator = iter(train_dataloader)
-    checkpoint_interval = training_config["checkpoint_interval"]
+    full_validation_interval = training_config["full_validation_interval"]
     progress = tqdm(total=max_steps, initial=step, desc="Training", unit="step", dynamic_ncols=True)
     try:
         while step < max_steps:
@@ -184,17 +176,19 @@ def train(
                 validation_batch_loss = validate(validation_batch_sequence, validation_batch_targets, model)
                 metrics["val/batch_loss"] = validation_batch_loss.item()
 
-            should_save_checkpoint = (
-                checkpoint_interval is not None and step % checkpoint_interval == 0
-            ) or step == max_steps
-
+            should_validate_full = step == max_steps or (
+                full_validation_interval is not None and step % full_validation_interval == 0
+            )
             # Validate on full validation set
-            if should_save_checkpoint:
+            if should_validate_full:
                 metrics["val/full_loss"] = validate_full_dataset(validation_dataloader, model)
 
             run.log(metrics, step=step)
 
             # Save checkpoint
+            should_save_checkpoint = checkpoint_interval is not None and (
+                step % checkpoint_interval == 0 or step == max_steps
+            )
             if should_save_checkpoint:
                 save_checkpoint(
                     model=model,
@@ -209,18 +203,28 @@ def train(
         run.finish()
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    args = parse_args(argv)
-    config = load_config(args.config)
+def train_from_config(
+    config_path: str | Path,
+    device_name: str,
+    checkpoint_dir: Path | None = None,
+    resume_from: Path | None = None,
+) -> None:
+    config = load_config(Path(config_path))
     train(
         config,
+        device_name=device_name,
+        checkpoint_dir=checkpoint_dir,
+        resume_from=resume_from,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args(argv)
+    train_from_config(
+        args.config,
         device_name=args.device,
         checkpoint_dir=args.checkpoint_dir,
-        wandb_project=args.wandb_project,
         resume_from=args.resume,
-        run_name=args.run_name,
-        wandb_entity=args.wandb_entity,
-        wandb_mode=args.wandb_mode,
     )
 
 
