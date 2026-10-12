@@ -77,6 +77,7 @@ class MultiheadSelfAttention(torch.nn.Module):
         weight3: Shaped[Tensor, "{self.d_model} {self.d_model}"],
         weight4: Shaped[Tensor, "{self.d_model} {self.d_model}"],
     ):
+        # for unit test
         self.q_proj.reset_parameters_with_given_weights(weight1)
         self.k_proj.reset_parameters_with_given_weights(weight2)
         self.v_proj.reset_parameters_with_given_weights(weight3)

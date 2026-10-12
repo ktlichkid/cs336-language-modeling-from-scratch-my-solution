@@ -1,0 +1,41 @@
+data:
+  train_path: ./cs336_basics/bpe/result/tokenized/owt_train.uint16.bin
+  validation_path: ./cs336_basics/bpe/result/tokenized/owt_valid.uint16.bin
+  token_dtype: uint16
+  batch_size: 64
+  context_length: 512
+
+model:
+  vocab_size: 32000
+  num_layers: 5
+  d_model: 384
+  num_heads: 12
+  d_ff: 1024
+  theta: 10000
+  dtype: float32
+
+optimizer:
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  epsilon: 1.0e-8
+
+scheduler:
+  max_learning_rate: 2.0e-3
+  min_learning_rate: 1.0e-4
+  warmup_steps: 1280
+  cosine_cycle_steps: 12800
+
+training:
+  # 64 * 512 * 12,800 = 419,430,400 training tokens.
+  max_steps: 12800
+  seed: 42
+  gradient_clip_norm: 1.0
+  validation_interval: 100
+  full_validation_interval: null
+  checkpoint_interval: 3000
+
+wandb:
+  project: cs336-assignment1
+  name: owt-d384-l5-420m-lr-2e-3
+  group: owt-main
+  tags: [owt, leaderboard, 420m, lr-2e-3]

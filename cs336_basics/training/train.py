@@ -54,6 +54,8 @@ def train(
     checkpoint_dir: Path | None = None,
     resume_from: Path | None = None,
 ) -> None:
+    torch.set_float32_matmul_precision("high")
+
     data_config = config["data"]
     model_config = config["model"]
     optimizer_config = config["optimizer"]

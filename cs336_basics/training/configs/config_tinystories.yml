@@ -2,7 +2,7 @@ data:
   train_path: ./cs336_basics/bpe/result/tokenized/TinyStoriesV2-GPT4-train.uint16.bin
   validation_path: ./cs336_basics/bpe/result/tokenized/TinyStoriesV2-GPT4-valid.uint16.bin
   token_dtype: uint16
-  batch_size: 128
+  batch_size: 64
   context_length: 256
 
 model:
@@ -20,21 +20,21 @@ optimizer:
   epsilon: 1.0e-8
 
 scheduler:
-  max_learning_rate: 1.0e-3
+  max_learning_rate: 2.0e-3
   min_learning_rate: 1.0e-4
-  warmup_steps: 1000
-  cosine_cycle_steps: 10000
+  warmup_steps: 2000
+  cosine_cycle_steps: 20000
 
 training:
-  max_steps: 10000
+  max_steps: 20000
   seed: 42
   gradient_clip_norm: 1.0
   validation_interval: 100
-  full_validation_interval: null
-  checkpoint_interval: null
+  full_validation_interval: 2000
+  checkpoint_interval: 2000
 
 wandb:
   project: cs336-assignment1
-  name: tinystories-baseline-10k
+  name: tinystories-baseline
   group: tinystories-baseline
   tags: [tinystories, baseline]

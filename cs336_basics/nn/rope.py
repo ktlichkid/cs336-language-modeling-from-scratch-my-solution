@@ -17,8 +17,7 @@ class RoPE(torch.nn.Module):
         k = torch.arange(0, self.d_k, 2, dtype=torch.float32, device=self.device)
         inv_freq = 1.0 / self.theta ** (k / self.d_k)
         positions = torch.arange(self.max_seq_len, dtype=torch.float32, device=self.device)
-        angle = torch.outer(positions, inv_freq)
-        assert angle.shape == (self.max_seq_len, self.d_k // 2)
+        angle = torch.outer(positions, inv_freq)  # (self.max_seq_len, self.d_k // 2)
 
         cos = angle.cos()
         sin = angle.sin()
@@ -30,8 +29,6 @@ class RoPE(torch.nn.Module):
         x: Shaped[Tensor, "... sequence_length {self.d_k}"],
         token_positions: Int[Tensor, "... sequence_length"],
     ) -> Shaped[Tensor, "... sequence_length {self.d_k}"]:
-        # Mixed precision is already handled here: rotations use float32 and
-        # the result is returned in the input dtype.
         out_type = x.dtype
         x = x.to(torch.float32)
 
