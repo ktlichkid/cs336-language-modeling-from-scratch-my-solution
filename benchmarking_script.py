@@ -35,6 +35,7 @@ def parse_args():
     parser.add_argument("--benchmark-steps", type=int, default=10)
     parser.add_argument("--mixed-precision", action="store_true")
     parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--sqrt-checkpointing", action="store_true")
     parser.add_argument("--profile-memory", action="store_true")
     args = parser.parse_args()
 
@@ -53,24 +54,26 @@ def precision_context(mixed_precision):
     return nullcontext()
 
 
-def warm_up_only(model, optimizer, sequence, target, steps, do_backward=True, do_optimizer=True, mixed_precision=False):
-    for step in range(steps):
+def run_step(model, optimizer, sequence, target, step, mode, mixed_precision=False):
+    with nvtx.range("forward"):
         optimizer.zero_grad()
         with precision_context(mixed_precision):
             logits = model(sequence)
             loss = cross_entropy(logits, target)
 
-        if do_backward:
+    if mode != "forward":
+        with nvtx.range("backward"):
             loss.backward()
 
-        if do_optimizer:
+    if mode == "full":
+        with nvtx.range("optimizer"):
             gradient_clipping(
                 model.parameters(),
                 max_l2_norm=1.0,
             )
 
             lr = learning_rate_schedule(
-                step=step + 1,
+                step=step,
                 lr_max=1e-3,
                 lr_min=1e-4,
                 warmup_iters=1000,
@@ -80,46 +83,24 @@ def warm_up_only(model, optimizer, sequence, target, steps, do_backward=True, do
                 group["lr"] = lr
             optimizer.step()
 
+
+def warm_up_only(model, optimizer, sequence, target, steps, mode, mixed_precision=False):
+    for step in range(1, steps + 1):
+        run_step(model, optimizer, sequence, target, step, mode, mixed_precision)
         torch.cuda.synchronize()
 
 
-def benchmark(model, optimizer, sequence, target, steps, do_backward=True, do_optimizer=True, mixed_precision=False, profile_memory=False):
+def benchmark(model, optimizer, sequence, target, steps, mode, start_step=0, mixed_precision=False, profile_memory=False):
     times = []
 
-    for step in range(steps):
+    for step_offset in range(steps):
         start = default_timer()
-        if step == 0 and profile_memory:
+        if step_offset == 0 and profile_memory:
             torch.cuda.memory._record_memory_history(max_entries=1000000)
-        with nvtx.range("forward"):
-            optimizer.zero_grad()
-            with precision_context(mixed_precision):
-                logits = model(sequence)
-                loss = cross_entropy(logits, target)
-
-        if do_backward:
-            with nvtx.range("backward"):
-                loss.backward()
-
-        if do_optimizer:
-            with nvtx.range("optimizer"):
-                gradient_clipping(
-                    model.parameters(),
-                    max_l2_norm=1.0,
-                )
-                lr = learning_rate_schedule(
-                    step=step + 1,
-                    lr_max=1e-3,
-                    lr_min=1e-4,
-                    warmup_iters=1000,
-                    cosine_cycle_iters=10000,
-                )
-                for group in optimizer.param_groups:
-                    group["lr"] = lr
-                optimizer.step()
-
+        run_step(model, optimizer, sequence, target, start_step + step_offset + 1, mode, mixed_precision)
 
         torch.cuda.synchronize()
-        if step == 0 and profile_memory:
+        if step_offset == 0 and profile_memory:
             torch.cuda.memory._dump_snapshot("memory_snapshot.pickle")
             torch.cuda.memory._record_memory_history(enabled=None)
         times.append(default_timer() - start)
@@ -153,6 +134,7 @@ def main():
         theta=10000,
         device=torch.device("cuda:0"),
         dtype=torch.float32,
+        sqrt_checkpointing=args.sqrt_checkpointing,
     )
     if args.compile:
         model = torch.compile(model)
@@ -165,22 +147,20 @@ def main():
         eps=1e-8,
     )
 
-    do_backward = args.mode != "forward"
-    do_optimizer = args.mode == "full"
     warm_up_only(
         model,
         optimizer,
         sequence,
         target,
         args.warmup_steps,
-        do_backward,
-        do_optimizer,
+        args.mode,
         args.mixed_precision,
     )
 
     precision = "bf16" if args.mixed_precision else "fp32"
     compile_mode = "compiled" if args.compile else "eager"
-    config_range = f"model={args.model_size},context={args.context_length},mode={args.mode},precision={precision},compile={compile_mode},warmup={args.warmup_steps},steps={args.benchmark_steps}"
+    checkpoint_mode = "sqrt" if args.sqrt_checkpointing else "none"
+    config_range = f"model={args.model_size},context={args.context_length},mode={args.mode},precision={precision},compile={compile_mode},checkpoint={checkpoint_mode},warmup={args.warmup_steps},steps={args.benchmark_steps}"
     with nvtx.range("benchmark"), nvtx.range(config_range):
         benchmark(
             model,
@@ -188,8 +168,8 @@ def main():
             sequence,
             target,
             args.benchmark_steps,
-            do_backward,
-            do_optimizer,
+            args.mode,
+            args.warmup_steps,
             args.mixed_precision,
             args.profile_memory,
         )

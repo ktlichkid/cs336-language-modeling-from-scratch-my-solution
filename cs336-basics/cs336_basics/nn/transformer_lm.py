@@ -1,6 +1,9 @@
+import math
+
 import torch
 from jaxtyping import Int, Shaped
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint
 
 from cs336_basics.nn.embedding import Embedding
 from cs336_basics.nn.linear import Linear
@@ -21,12 +24,14 @@ class TransformerLM(torch.nn.Module):
         theta: float,
         device: torch.device | None,
         dtype: torch.dtype | None,
+        sqrt_checkpointing: bool = False,
     ):
         super().__init__()
 
         self.device = device if device else torch.device("cpu")
         self.dtype = dtype if dtype else torch.float32
         self.context_length = context_length
+        self.sqrt_checkpointing = sqrt_checkpointing
 
         self.rope = RoPE(theta=theta, d_k=d_model // num_heads, max_seq_len=context_length, device=self.device)
         self.token_embeddings = Embedding(vocab_size, d_model, device=self.device, dtype=self.dtype)
@@ -57,10 +62,24 @@ class TransformerLM(torch.nn.Module):
         self.ln_final.reset_parameters()
         self.lm_head.reset_parameters()
 
+    def _run_layers(self, x: Tensor, start: int, end: int) -> Tensor:
+        for layer_index in range(start, end):
+            x = self.layers[layer_index](x)
+        return x
+
     def forward(self, x: Int[Tensor, "... sequence_length"]) -> Shaped[Tensor, "... sequence_length vocab_size"]:
         embeddings = self.token_embeddings(x)
-        for layer in self.layers:
-            embeddings = layer(embeddings)
+        if self.sqrt_checkpointing:
+            chunk_size = math.ceil(math.sqrt(len(self.layers)))
+            for start in range(0, len(self.layers), chunk_size):
+                end = min(start + chunk_size, len(self.layers))
+                embeddings = checkpoint(
+                    lambda hidden, start=start, end=end: self._run_layers(hidden, start, end),
+                    embeddings,
+                    use_reentrant=False,
+                )
+        else:
+            embeddings = self._run_layers(embeddings, 0, len(self.layers))
 
         logits = self.lm_head(self.ln_final(embeddings))  # for training, so softmax not needed
         return logits
