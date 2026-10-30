@@ -11,8 +11,8 @@ class Linear(torch.nn.Module):
         self,
         in_features: int,
         out_features: int,
-        device: torch.device | None,
-        dtype: torch.dtype | None,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
     ):
         super().__init__()
 
@@ -23,6 +23,7 @@ class Linear(torch.nn.Module):
         self.weight = torch.nn.Parameter(
             torch.empty(out_features, in_features, dtype=self.dtype).to(self.device), requires_grad=True
         )
+        self.reset_parameters()
 
     def reset_parameters(self):
         std = math.sqrt(2 / (self.in_features + self.out_features))

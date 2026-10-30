@@ -1,6 +1,9 @@
 import torch
 import einops
 
+# Add this to pass unit test
+from cs336_systems.flash_attention_triton import _flash_attention_backward
+
 
 class FlashAttentionPyTorch(torch.autograd.Function):
     @staticmethod
@@ -17,6 +20,7 @@ class FlashAttentionPyTorch(torch.autograd.Function):
 
         batch_size, tile_count_q, _, hidden_dim = query_tiled.shape
         tile_count_k = key_tiled.shape[1]
+        ctx.is_causal = is_causal
 
         for batch in range(batch_size):
             # loop over batches, as 1 tile can only process one batch
@@ -55,4 +59,18 @@ class FlashAttentionPyTorch(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        raise NotImplementedError
+        # Add this to pass unit test
+        output_l, query, key, value, output = ctx.saved_tensors
+        assert output.shape == grad_output.shape, "Gradient shape mismatch"  # batch, seq_len, dim
+
+        delta_q, delta_k, delta_v = _flash_attention_backward(
+            query,
+            key,
+            value,
+            output,
+            output_l,
+            grad_output,
+            ctx.is_causal,
+        )
+
+        return delta_q, delta_k, delta_v, None

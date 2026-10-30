@@ -21,6 +21,7 @@ class Embedding(torch.nn.Module):
         self.weight = torch.nn.Parameter(
             torch.empty(num_embeddings, embedding_dim, dtype=self.dtype).to(self.device), requires_grad=True
         )
+        self.reset_parameters()
 
     def reset_parameters(self):
         torch.nn.init.trunc_normal_(
