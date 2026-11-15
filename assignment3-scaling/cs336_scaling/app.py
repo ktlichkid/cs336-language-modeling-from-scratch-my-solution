@@ -6,7 +6,6 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-from cs336_scaling.api.internal import router as internal_router
 from cs336_scaling.api.public import router as public_router
 from cs336_scaling.db import init_db
 from cs336_scaling.log.setup import configure_logging
@@ -32,8 +31,6 @@ def create_app() -> FastAPI:
             "http://127.0.0.1:8000",
             "http://localhost:8080",
             "http://127.0.0.1:8080",
-            "http://hyperturing.stanford.edu:8000",
-            "http://172.24.75.170:8000",
         ],
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["X-API-Key", "Content-Type"],
@@ -46,7 +43,6 @@ def create_app() -> FastAPI:
 
     configure_logging(app=app, log_file="logs/api/api.jsonl")
     app.include_router(public_router)
-    app.include_router(internal_router)
     return app
 
 

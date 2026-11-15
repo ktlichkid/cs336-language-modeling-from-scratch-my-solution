@@ -1,511 +1,426 @@
-import logging
-import threading
+"""GPU training core and subprocess entrypoint; no Modal, DB, or HTTP imports."""
+
+import json
+import math
+
+import numpy as np
+import os
 import time
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
-import equinox.nn as nn
-import jax
-import modal
-import wandb
-from jax.sharding import AxisType, NamedSharding
-from jax.sharding import PartitionSpec as P
-from jaxtyping import Array
-
-from cs336_scaling.api.internal import (
-    CompletedPayload,
-    FailedPayload,
-)
-from cs336_scaling.internal_client import (
-    post_internal_finish,
-    post_internal_worker_event,
-)
-from cs336_scaling.log.setup import configure_logging
-from cs336_scaling.modal_utils import MODAL_SECRETS, VOLUME_MOUNTS, app, build_image
-from cs336_scaling.schemas.event import (
-    PreemptedEvent,
-    RunHeartbeatEvent,
-    RunStartedEvent,
-    ValidationLossEvent,
-)
-from cs336_scaling.schemas.experiment import TimeoutReason, UnexpectedReason
-from cs336_scaling.tokenized_data import DCLMData
-from cs336_scaling.training.data import Batch, download_data
-from cs336_scaling.training.loop import OuterLossResult, outer_loss
-from cs336_scaling.training.model.basic_model import (
-    BasicCausalLM,
-    BasicTransformerConfig,
-)
-from cs336_scaling.training.model.jax_utils import (
-    count_params,
-    show_memory_analysis,
-    tree_rearrange,
-)
-from cs336_scaling.training.optimizer import AdamWConfig
+from cs336_scaling.utils import atomic_json
 from cs336_scaling.training.training_config import TrainingConfig
-from cs336_scaling.utils import format_bytes, format_params
-
-logger = logging.getLogger(__name__)
 
 
-def default_training_config() -> TrainingConfig:
+def default_training_config():
+    from cs336_scaling.training.model.config import BasicTransformerConfig
+    from cs336_scaling.training.optimizer import AdamWConfig
+
     return TrainingConfig(
         architecture_config=BasicTransformerConfig(
             attention_bias=False,
             head_dim=64,
-            hidden_size=448,
-            intermediate_size=1280,
-            num_attention_heads=7,
-            num_hidden_layers=9,
-            num_key_value_heads=7,
-            rms_norm_eps=1e-06,
-            rope_theta=1000000,
+            hidden_size=128,
+            intermediate_size=384,
+            num_attention_heads=2,
+            num_hidden_layers=4,
+            num_key_value_heads=2,
+            rms_norm_eps=1e-6,
+            rope_theta=1_000_000,
             tie_word_embeddings=False,
             dtype="bfloat16",
             vocab_size=32000,
         ),
         optimizer_config=AdamWConfig(),
-        train_batch_size=128,
-        val_batch_size=32,
-        total_train_tokens=16 * 2**16,
-        max_runtime_seconds=30,
+        train_batch_size=8,
+        val_batch_size=8,
+        total_train_tokens=1_048_576,
+        max_runtime_seconds=600,
         model_seed=0,
     )
 
 
-@dataclass
-class TrainingResult:
-    val_losses: list[float]
-    estimated_memory: float
-    training_time: float
-    model_params: int
+def run_training(config: TrainingConfig, context: dict, *, allow_cpu=False):
+    import jax
+    from equinox import nn
+    from jax.sharding import AxisType, NamedSharding
+    from jax.sharding import PartitionSpec as P
+    from cs336_scaling.tokenized_data import TokenData
+    from cs336_scaling.training.data import Batch, prefetch_batches
+    from cs336_scaling.training.loop import train_model, val_model
+    from cs336_scaling.training.model.basic_model import BasicCausalLM
+    from cs336_scaling.training.model.jax_utils import count_params
 
-
-@app.function(
-    image=build_image(include_tailscale=True),
-    volumes=VOLUME_MOUNTS,
-    timeout=60 * 60 * 12,
-    secrets=MODAL_SECRETS,
-    gpu="B200",
-    ephemeral_disk=1099511,
-)
-def run_training(
-    training_config: TrainingConfig, sunet_id: str, experiment_id: int
-) -> TrainingResult:
-    train_started_at: float | None = None
-    modal_function_call_id = modal.current_function_call_id()
-    if modal_function_call_id is None:
-        raise ValueError(
-            "modal function call id is unavailable outside a Modal function call"
-        )
-    (output_path := Path(f"output/{sunet_id}/{experiment_id}")).mkdir(
-        parents=True, exist_ok=True
-    )
-    configure_logging(log_file=output_path.resolve() / "log.log", log_format="json")
-    (output_path / "training_config.json").write_text(
-        training_config.model_dump_json(indent=2) + "\n"
-    )
-
-    log_extra = {
-        "experiment_id": experiment_id,
-        "sunet_id": sunet_id,
-        "training_config_unique_id": training_config.unique_id,
-        "modal_function_call_id": modal_function_call_id,
-    }
-    logger.info(
-        "training_started",
-        extra=log_extra
-        | {
-            "training_config": training_config.model_dump(mode="json"),
-            "output_path": output_path,
-        },
-    )
-    wandb_run = wandb.init(
-        entity="hashimoto-group",
-        project="cs336-scaling-2026",
-        name=f"{sunet_id}-{experiment_id}-{training_config.unique_id}",
-        id=f"{sunet_id}-{experiment_id}-{training_config.unique_id}",
-        group=sunet_id,
-        config=training_config.model_dump(mode="json") | log_extra,
-        dir=output_path,
-        resume="allow",
-    )
-    try:
-        post_internal_worker_event(
-            experiment_id,
-            RunStartedEvent(
-                run_id=modal_function_call_id,
-                wandb_path=wandb_run.path,
-            ),
-            log_extra=log_extra,
-        )
-    except Exception:
-        logger.exception("training_started_event_report_failed", extra=log_extra)
-    jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
-
-    data = DCLMData()
-
-    def elapsed_training_seconds() -> float:
-        if train_started_at is None:
-            return 0.0
-        return time.perf_counter() - train_started_at
-
-    def run() -> TrainingResult:
-        nonlocal train_started_at
-        mesh = jax.make_mesh(
-            (jax.device_count(),), ("fsdp",), axis_types=(AxisType.Explicit,)
-        )
-        jax.set_mesh(mesh)
-        data_sharding = NamedSharding(mesh, P(None, "fsdp", None))
-
-        def put_batched_data(batch: Batch, batch_size: int) -> Batch[Array]:
-            return jax.device_put(
-                tree_rearrange(
-                    batch.to_jax(),
-                    "(loops batch) ... -> loops batch ...",
-                    batch=batch_size,
-                ),
-                data_sharding,
+    if not allow_cpu and jax.default_backend() != "gpu":
+        raise RuntimeError("a working local GPU is required (no CPU fallback)")
+    if jax.device_count() != 1:
+        raise RuntimeError("exactly one visible device is required")
+    output = Path(context["output_dir"])
+    output.mkdir(parents=True, exist_ok=True)
+    data = TokenData(Path(context["manifest"]))
+    if data.manifest.identity != context["manifest_hash"]:
+        raise ValueError("manifest changed after submission")
+    data.require("train", config.total_train_tokens)
+    val_tokens = int(context.get("validation_tokens", 2**18))
+    final_tokens = int(context.get("final_validation_tokens", 2**20))
+    for n in (val_tokens, final_tokens if context["phase"] == "final" else val_tokens):
+        if n % (512 * config.val_batch_size):
+            raise ValueError(
+                "validation tokens must be divisible by 512 * val_batch_size"
             )
+    data.require("validation", val_tokens)
+    if context["phase"] == "final":
+        data.require("final_holdout", final_tokens)
+    if data.manifest.vocab_size != config.architecture_config.vocab_size:
+        raise ValueError("model vocabulary differs from tokenizer")
+    mesh = jax.make_mesh((1,), ("fsdp",), axis_types=(AxisType.Explicit,))
+    jax.set_mesh(mesh)
+    sharding = NamedSharding(mesh, P(None, "fsdp", None))
 
-        def train_data(
-            batch_idx: int,
-        ) -> Batch[Array]:
-            return put_batched_data(
-                Batch.train_data(
-                    data_result,
-                    batch_idx=batch_idx,
-                    training_config=training_config,
-                ),
-                batch_size=training_config.train_batch_size,
-            )
-
-        logger.info("data_download_started", extra=log_extra)
-        data_download_started_at = time.perf_counter()
-        data_result = download_data(data.try_load(), training_config)
-        data_download_seconds = time.perf_counter() - data_download_started_at
-        logger.info(
-            "data_download_completed",
-            extra=log_extra
-            | {
-                "download_seconds": round(data_download_seconds, 3),
-                "train_files": len(data_result.train_filepaths),
-                "n_train_tokens_per_chunk": data_result.n_train_tokens_per_chunk,
-                "n_validation_tokens": data_result.n_validation_tokens,
-                "validation_filepath": str(data_result.validation_filepath),
-            },
+    @jax.jit
+    def make_model():
+        model, state = nn.make_with_state(BasicCausalLM)(
+            config.architecture_config, key=jax.random.PRNGKey(config.model_seed)
         )
-        logger.info("validation_data_loading_started", extra=log_extra)
-        val_data = put_batched_data(
-            Batch.val_data(
-                data_result,
-                training_config=training_config,
-            ),
-            batch_size=training_config.val_batch_size,
-        )
-        logger.info("validation_data_loading_completed", extra=log_extra)
+        return model.apply_sharding(mesh), state
 
-        @jax.jit
-        def make_model() -> tuple[BasicCausalLM, nn.State]:
-            model, state = cast(
-                tuple[BasicCausalLM, nn.State],
-                nn.make_with_state(BasicCausalLM)(
-                    training_config.architecture_config,
-                    key=jax.random.PRNGKey(training_config.model_seed),
-                ),
-            )
-            model = model.apply_sharding(mesh)
-            return model, state
+    model, state = make_model()
+    state = model.layers.self_attn.rotary.update_cache(state, config.seq_len)
+    optimizer = config.optimizer_config.build(config)
+    opt_state = optimizer.init(model)
+    model_params = count_params(model)
+    nonembedding_params = model_params - count_params(model.embed_tokens)
+    if model.lm_head is not None:
+        nonembedding_params -= count_params(model.lm_head)
+    train_block = jax.jit(lambda m, s, b, o: train_model(m, s, b, config, o))
+    eval_block = jax.jit(val_model)
+    compiled_train, compiled_eval = {}, {}
+    steps_per_block = int(context.get("steps_per_block", 16))
+    losses, wb, step, started = [], None, 0, None
+    compute_seconds = 0.0
+    eval_seconds = 0.0
+    compiler_estimates = []
+    training_time = None
+    cleanup_seconds = 0.0
+    result = None
 
-        model, state = make_model()
+    def emit(metrics):
+        with (output / "metrics.jsonl").open("a") as f:
+            f.write(json.dumps(metrics, allow_nan=False) + "\n")
+        if wb is not None:
+            try:
+                wb.log(metrics)
+            except Exception as exc:
+                print(f"W&B sync error: {exc}", flush=True)
 
-        model_params = count_params(model)
+    last_progress = 0.0
 
-        logger.info(
-            "model_created",
-            extra=log_extra | {"model_params": model_params},
-        )
-        wandb.log({"model_params": model_params})
-        print(f"training a {format_params(model_params)} model")
-
-        optimizer = training_config.optimizer_config.build(training_config)
-        opt_state = optimizer.init(model)
-
-        logger.info("compilation_started", extra=log_extra)
-        compile_start = time.perf_counter()
-        estimated_memory = show_memory_analysis(
-            outer_loss,
-            model,
-            state,
-            train_data(batch_idx=0),
-            val_data,
-            training_config,
-            opt_state,
-        )
-        compile_seconds = time.perf_counter() - compile_start
-        logger.info(
-            "compilation_completed",
-            extra=log_extra
-            | {
-                "compile_seconds": round(compile_seconds, 3),
-                "estimated_memory_bytes": estimated_memory,
-            },
-        )
-        wandb.log(
+    def write_progress(*, finished=False, force=False):
+        nonlocal last_progress
+        now = time.monotonic()
+        if not (force or finished) and now - last_progress < 10:
+            return
+        last_progress = now
+        atomic_json(
+            output / "progress.json",
             {
-                "compile_seconds": compile_seconds,
-                "estimated_memory_bytes": estimated_memory,
-            }
+                "step": step,
+                "val_losses": losses,
+                "training_started_monotonic": started,
+                "training_time": training_time
+                if training_time is not None
+                else now - started,
+                "training_finished": finished,
+                "cleanup_seconds": cleanup_seconds,
+            },
+            durable=False,
         )
-        print(f"compiled in {compile_seconds:.2f}s")
-        logger.info("training_loop_started", extra=log_extra)
-        timeout_report_lock = threading.Lock()
-        timeout_reported: bool = False
-        val_losses: list[float] = []
 
-        def post_training_timed_out(elapsed_seconds: float) -> None:
-            nonlocal timeout_reported
-            with timeout_report_lock:
-                if timeout_reported:
-                    return
-                post_internal_finish(
-                    experiment_id,
-                    FailedPayload(
-                        result_type="failed",
-                        used_runtime_seconds=elapsed_seconds,
-                        reason=TimeoutReason(partial_val_losses=val_losses),
-                    ),
-                    log_extra=log_extra,
-                )
-                timeout_reported = True
+    def check_time():
+        if (
+            started is not None
+            and time.monotonic() - started >= config.max_runtime_seconds
+        ):
+            raise TimeoutError("training runtime exceeded")
 
-        def cancel_modal_call_after_timeout() -> None:
-            grace_max_runtime = training_config.max_runtime_seconds * 1.05 + 10
-            assert train_started_at is not None
-            cancel_at = train_started_at + grace_max_runtime
-            while (remaining_seconds := cancel_at - time.perf_counter()) > 0:
-                elapsed_seconds = elapsed_training_seconds()
-                try:
-                    post_internal_worker_event(
-                        experiment_id,
-                        RunHeartbeatEvent(
-                            run_id=modal_function_call_id,
-                            elapsed_seconds=elapsed_seconds,
-                        ),
-                        log_extra=log_extra,
-                    )
-                except Exception:
-                    logger.exception(
-                        "run_heartbeat_event_report_failed",
-                        extra=log_extra
-                        | {"elapsed_seconds": round(elapsed_seconds, 3)},
-                    )
-                time.sleep(min(60, remaining_seconds))
-            elapsed_seconds = elapsed_training_seconds()
-            assert elapsed_seconds > training_config.max_runtime_seconds
-            logger.warning(
-                "training_runtime_exceeded_canceling_modal_call",
-                extra=log_extra
-                | {
-                    "elapsed_seconds": round(elapsed_seconds, 3),
-                    "max_runtime_seconds": training_config.max_runtime_seconds,
-                },
+    def batch(split, start, size, steps=1):
+        x, y = data.batch(split, start, size * steps)
+        b = Batch(
+            input_ids=x.reshape(steps, size, 512), labels=y.reshape(steps, size, 512)
+        )
+        return jax.device_put(b.to_jax(), sharding)
+
+    def evaluate(split, tokens, enforce=True):
+        total = 0.0
+        total_batches = tokens // (512 * config.val_batch_size)
+        for start in range(0, total_batches, steps_per_block):
+            if enforce:
+                check_time()
+            n = min(steps_per_block, total_batches - start)
+            b = batch(
+                split, start * 512 * config.val_batch_size, config.val_batch_size, n
             )
+            loss = compiled_eval[n](model, state, b)
+            total += float(jax.block_until_ready(loss))
+        value = total / (tokens // (512 * config.val_batch_size))
+        if not math.isfinite(value):
+            raise ValueError("nonfinite validation loss")
+        return value
+
+    try:
+        if context.get("wandb_mode", "online") != "disabled":
+            import wandb
+
             try:
-                post_training_timed_out(elapsed_seconds)
-            finally:
-                modal.FunctionCall.from_id(modal_function_call_id).cancel(
-                    terminate_containers=True
+                wb = wandb.init(
+                    entity=os.getenv("WANDB_ENTITY"),
+                    project=os.getenv("WANDB_PROJECT", "cs336-scaling-spark"),
+                    mode=context.get("wandb_mode", "online"),
+                    id=context["run_id"],
+                    group=context["phase"],
+                    dir=str(output),
+                    config={
+                        "training": config.model_dump(mode="json"),
+                        "execution": context,
+                    },
+                    settings=wandb.Settings(init_timeout=30),
                 )
-
-        def raise_if_training_timed_out(
-            elapsed_seconds: float, max_runtime_seconds: float
-        ) -> None:
-            if elapsed_seconds <= max_runtime_seconds:
-                return
-            post_training_timed_out(elapsed_seconds)
-            raise TimeoutError(f"training exceeded {max_runtime_seconds}s")
-
-        def post_validation_loss_event(val_losses: list[float]) -> None:
-            try:
-                post_internal_worker_event(
-                    experiment_id,
-                    ValidationLossEvent(
-                        run_id=modal_function_call_id,
-                        val_losses=val_losses,
-                    ),
-                    log_extra=log_extra,
+            except Exception as exc:
+                print(f"W&B unavailable; local recording continues: {exc}", flush=True)
+        # Compile representative blocks without updating model/optimizer state.
+        compilation_start = time.monotonic()
+        block_sizes = {min(steps_per_block, config.optimizer_steps_per_eval)}
+        remainder = config.optimizer_steps_per_eval % steps_per_block
+        if remainder:
+            block_sizes.add(remainder)
+        for n in block_sizes:
+            compiled = train_block.lower(
+                model, state, batch("train", 0, config.train_batch_size, n), opt_state
+            ).compile()
+            compiled_train[n] = compiled
+            analysis = compiled.memory_analysis()
+            if analysis is not None:
+                compiler_estimates.append(
+                    {
+                        "steps": n,
+                        "arguments_bytes": analysis.argument_size_in_bytes,
+                        "outputs_bytes": analysis.output_size_in_bytes,
+                        "temporary_bytes": analysis.temp_size_in_bytes,
+                    }
                 )
-            except Exception:
-                logger.exception(
-                    "validation_loss_event_report_failed",
-                    extra=log_extra | {"val_losses": val_losses},
+        eval_sizes = set()
+        for tokens in (
+            val_tokens,
+            final_tokens if context["phase"] == "final" else val_tokens,
+        ):
+            batches = tokens // (512 * config.val_batch_size)
+            eval_sizes.add(min(steps_per_block, batches))
+            if batches % steps_per_block:
+                eval_sizes.add(batches % steps_per_block)
+        for n in eval_sizes:
+            split = (
+                "validation"
+                if n * 512 * config.val_batch_size <= val_tokens
+                else "final_holdout"
+            )
+            compiled_eval[n] = eval_block.lower(
+                model, state, batch(split, 0, config.val_batch_size, n)
+            ).compile()
+        jax.block_until_ready((model, state, opt_state))
+        compile_seconds = time.monotonic() - compilation_start
+        emit({"compile_seconds": compile_seconds, "model_params": model_params})
+        started = time.monotonic()
+        write_progress()
+        for evaluation in range(config.n_evals):
+            boundary = (evaluation + 1) * config.optimizer_steps_per_eval
+            requests = (
+                (
+                    "train",
+                    s * config.tokens_per_optimizer_step,
+                    min(steps_per_block, boundary - s) * config.train_batch_size,
                 )
-
-        res: OuterLossResult | None = None
-        train_started_at = time.perf_counter()
-        threading.Thread(target=cancel_modal_call_after_timeout, daemon=True).start()
-        for i in range(training_config.n_evals):
-            raise_if_training_timed_out(
-                elapsed_training_seconds(),
-                training_config.max_runtime_seconds,
+                for s in range(step, boundary, steps_per_block)
             )
-
-            chunk_started_at = time.perf_counter()
-            logger.info(
-                "training_chunk_started",
-                extra=log_extra | {"chunk_index": i},
-            )
-            res: OuterLossResult = outer_loss(
-                model,
-                state,  # ty:ignore[too-many-positional-arguments]
-                train_data(batch_idx=i),
-                val_data,
-                training_config,
-                opt_state,
-            )  # ty:ignore[invalid-assignment]
-            model = res.model
-            opt_state = res.opt_state
-            chunk_seconds = time.perf_counter() - chunk_started_at
-            tokens_seen = (i + 1) * training_config.eval_every_tokens
-            val_loss = res.val_loss.item()
-            logger.info(
-                "training_chunk_completed",
-                extra=log_extra
-                | {
-                    "chunk_index": i,
-                    "chunk_seconds": round(chunk_seconds, 3),
-                    "val_loss": val_loss,
-                },
-            )
-            val_losses.append(val_loss)
-            val_event_executor.submit(post_validation_loss_event, list(val_losses))
-            wandb.log(
+            for x, y in prefetch_batches(data.batch, requests):
+                check_time()
+                n = x.shape[0] // config.train_batch_size
+                b = jax.device_put(
+                    Batch(
+                        input_ids=x.reshape(n, config.train_batch_size, 512),
+                        labels=y.reshape(n, config.train_batch_size, 512),
+                    ).to_jax(),
+                    sharding,
+                )
+                tick = time.monotonic()
+                model, state, train_losses, opt_state = compiled_train[n](
+                    model, state, b, opt_state
+                )
+                jax.block_until_ready((model, state, train_losses, opt_state))
+                compute_seconds += time.monotonic() - tick
+                step += n
+                train_loss = float(np.asarray(train_losses).mean())
+                if not math.isfinite(train_loss):
+                    raise ValueError("nonfinite training loss")
+                write_progress()
+            eval_start = time.monotonic()
+            val_loss = evaluate("validation", val_tokens)
+            eval_seconds += time.monotonic() - eval_start
+            losses.append(val_loss)
+            write_progress(force=True)
+            check_time()
+            emit(
                 {
-                    "chunk": i,
-                    "tokens": tokens_seen,
-                    "train_progress_pct": tokens_seen
-                    / training_config.total_train_tokens
-                    * 100.0,
-                    "optimizer_step": (i + 1)
-                    * training_config.optimizer_steps_per_eval,
-                    "train_loss": res.train_losses.mean().item(),
+                    "step": step,
+                    "tokens": step * config.tokens_per_optimizer_step,
+                    "train_loss": train_loss,
                     "val_loss": val_loss,
-                    "chunk_seconds": chunk_seconds,
+                    "val_losses": list(losses),
+                    "training_time": time.monotonic() - started,
                 }
             )
-            print(f"{res.val_loss} {res.train_losses}")
-        if res is None:
-            raise RuntimeError("training_config did not schedule any training chunks")
-
-        jax.block_until_ready(res)
-        train_time = elapsed_training_seconds()
-        raise_if_training_timed_out(train_time, training_config.max_runtime_seconds)
-        print(res.train_losses)
-        print(
-            f"Trained to {res.val_loss=:.10f} in {train_time:.2f}s and used {format_bytes(estimated_memory)} memory"
+        training_time = time.monotonic() - started
+        write_progress(finished=True)
+        holdout_started = time.monotonic()
+        holdout = (
+            evaluate("final_holdout", final_tokens, enforce=False)
+            if context["phase"] == "final"
+            else None
         )
-        print(val_losses)
-        logger.info(
-            "training_completed",
-            extra=log_extra
-            | {
-                "train_seconds": round(train_time, 3),
-                "final_val_loss": res.val_loss.item(),
-                "estimated_memory_bytes": estimated_memory,
-            },
+        holdout_seconds = (
+            time.monotonic() - holdout_started if holdout is not None else 0.0
         )
-        wandb.log(
-            {
-                "train_seconds": train_time,
-                "final_val_loss": res.val_loss.item(),
-            }
-        )
-        wandb.finish()
-
-        post_internal_finish(
-            experiment_id,
-            CompletedPayload(
-                result_type="completed",
-                used_runtime_seconds=train_time,
-                val_losses=val_losses,
-            ),
-            log_extra=log_extra,
-        )
-
-        return TrainingResult(
-            val_losses=val_losses,
-            estimated_memory=estimated_memory,
-            training_time=train_time,
-            model_params=model_params,
-        )
-
-    val_event_executor = ThreadPoolExecutor(max_workers=1)
-    try:
-        return run()
-    except TimeoutError:
-        logger.warning("training_timeout_already_reported", extra=log_extra)
-        raise
-    except KeyboardInterrupt:
-        elapsed_seconds = elapsed_training_seconds()
-        preempted_log_extra = log_extra | {
-            "elapsed_seconds": round(elapsed_seconds, 3),
+        device_memory = jax.devices()[0].memory_stats()
+        result = {
+            "device_memory_stats": device_memory,
+            "compiler_memory_estimates": compiler_estimates,
+            "eval_seconds": eval_seconds,
+            "final_holdout_seconds": holdout_seconds,
+            "result_type": "completed",
+            "backend": jax.default_backend(),
+            "attention_backend": "flash_hog",
+            "device": str(jax.devices()[0]),
+            "used_runtime_seconds": training_time,
+            "val_losses": losses,
+            "final_holdout_loss": holdout,
+            "model_params": model_params,
+            "nonembedding_params": nonembedding_params,
+            # Historical names retained; these measure synchronized block wall time,
+            # including any queued transfer wait, not pure GPU kernel execution.
+            "compute_seconds": compute_seconds,
+            "train_block_seconds": compute_seconds,
+            "train_block_tokens_per_second": config.total_train_tokens
+            / max(compute_seconds, 1e-9),
+            "training_loop_tokens_per_second": config.total_train_tokens
+            / max(training_time, 1e-9),
+            "tokens_per_second": config.total_train_tokens / max(compute_seconds, 1e-9),
+            "proxy_flops": 6 * model_params * config.total_train_tokens,
+            "compile_seconds": compile_seconds,
+            "actual_train_tokens": config.total_train_tokens,
         }
-        logger.warning("preempted", extra=preempted_log_extra)
-        try:
-            post_internal_worker_event(
-                experiment_id,
-                PreemptedEvent(run_id=modal_function_call_id),
-                log_extra=preempted_log_extra,
+        if holdout is not None:
+            prediction = (
+                context["prediction"]["predicted_final_loss"]
+                if "prediction" in context
+                else None
             )
-        except Exception:
-            logger.exception(
-                "training_preempted_event_report_failed",
-                extra=preempted_log_extra,
-            )
-        raise
-    except Exception as exc:
-        elapsed_seconds = elapsed_training_seconds()
-        logger.exception(
-            "training_unexpected_error",
-            extra=log_extra
-            | {
-                "error_type": type(exc).__name__,
-                "error": str(exc),
-                "elapsed_seconds": round(elapsed_seconds, 3),
-            },
+            if prediction is not None:
+                result["prediction_absolute_error"] = abs(holdout - prediction)
+                result["prediction_relative_error"] = (
+                    abs(holdout - prediction) / prediction
+                )
+        emit(
+            {"final_holdout_loss": holdout}
+            if holdout is not None
+            else {"final_val_loss": losses[-1]}
         )
-        try:
-            post_internal_finish(
-                experiment_id,
-                FailedPayload(
-                    result_type="failed",
-                    used_runtime_seconds=elapsed_seconds,
-                    reason=UnexpectedReason(failure=f"{type(exc).__name__}: {exc}"),
-                ),
-                log_extra=log_extra,
-            )
-        except Exception:
-            logger.exception("training_unexpected_error_report_failed", extra=log_extra)
+        return result
+    except BaseException:
+        result = None
+        # Freeze the training clock before W&B/process cleanup, also on failure.
+        if started is not None:
+            if training_time is None:
+                training_time = time.monotonic() - started
+            try:
+                write_progress(finished=True)
+            except OSError as exc:
+                print(f"Could not save terminal progress: {exc}", flush=True)
         raise
     finally:
-        val_event_executor.shutdown(wait=True)
+        cleanup_started = time.monotonic()
+        if wb is not None:
+            try:
+                wb.finish()
+            except Exception as exc:
+                print(f"W&B finish failed: {exc}", flush=True)
+        cleanup_seconds = time.monotonic() - cleanup_started
+        if result is not None:
+            result["cleanup_seconds"] = cleanup_seconds
+        elif started is not None:
+            try:
+                write_progress(finished=True)
+            except OSError as exc:
+                print(f"Could not save cleanup timing: {exc}", flush=True)
 
 
-@app.local_entrypoint()
-def modal_main():
-    training_config = default_training_config()
-    print(
-        "final result",
-        run_training.remote(
-            training_config,
-            sunet_id="local",
-            experiment_id=1,
-        ),
-    )
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--task", type=Path, required=True)
+    args = parser.parse_args()
+    task = json.loads(args.task.read_text())
+    context = task["context"]
+    output = Path(context["output_dir"])
+    try:
+        import importlib.metadata
+        import platform
+
+        atomic_json(
+            output / "environment.json",
+            {
+                "python": platform.python_version(),
+                "architecture": platform.machine(),
+                "versions": {
+                    dist.metadata["Name"]: dist.version
+                    for dist in importlib.metadata.distributions()
+                    if dist.metadata["Name"].lower()
+                    in {
+                        "jax",
+                        "equinox",
+                        "optax",
+                        "numpy",
+                        "wandb",
+                        "pyarrow",
+                        "transformers",
+                        "flash-hog",
+                    }
+                },
+            },
+        )
+        result = run_training(
+            TrainingConfig.model_validate(task["training_config"]), context
+        )
+    except BaseException as exc:
+        progress = (
+            json.loads((output / "progress.json").read_text())
+            if (output / "progress.json").exists()
+            else {}
+        )
+        result = {
+            "result_type": "failed",
+            "used_runtime_seconds": task["training_config"]["max_runtime_seconds"]
+            if isinstance(exc, TimeoutError)
+            else progress.get("training_time", 0),
+            "val_losses": progress.get("val_losses", []),
+            "cleanup_seconds": progress.get("cleanup_seconds", 0),
+            "failure": "timeout"
+            if isinstance(exc, TimeoutError)
+            else f"{type(exc).__name__}: {exc}",
+        }
+        atomic_json(output / "result.json", result)
+        raise
+    atomic_json(output / "result.json", result)
 
 
 if __name__ == "__main__":
-    run_training.local(default_training_config(), sunet_id="local", experiment_id=2)
+    main()

@@ -7,10 +7,8 @@ from cs336_scaling.budget import compute_user_budget_summary
 from cs336_scaling.config import utc_now
 from cs336_scaling.db import SessionDep
 from cs336_scaling.db.tables import (
-    EventLogTable,
     ExperimentTable,
     FinalSubmissionTable,
-    UserTable,
 )
 from cs336_scaling.schemas import (
     BudgetSummary,
@@ -19,8 +17,6 @@ from cs336_scaling.schemas import (
     FinalSubmissionResponse,
     SubmitResponse,
 )
-from cs336_scaling.schemas.event import QueueEvent
-from cs336_scaling.schemas.experiment import QueuedExperimentStatus
 from cs336_scaling.training.training_config import TrainingConfig
 
 router = APIRouter()
@@ -31,79 +27,45 @@ def submit_experiment(
     training_config: TrainingConfig,
     current_user: CurrentUserDep,
     session: SessionDep,
+    phase: str = "exploration",
+    failed_experiment_id: int | None = None,
+    reason: str | None = None,
 ) -> SubmitResponse:
-    now = utc_now()
-    with session.begin():
-        locked_user = session.scalar(
-            select(UserTable)
-            .where(UserTable.sunet_id == current_user.sunet_id)
-            .with_for_update()
-        )
-        if locked_user is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="invalid API key",
-            )
+    from cs336_scaling.experiment_state import enqueue
 
-        budget_summary = compute_user_budget_summary(
-            session=session,
-            user_sunet_id=current_user.sunet_id,
-        )
-        if training_config.max_runtime_seconds > budget_summary.remaining_seconds:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "message": "insufficient budget",
-                    "budget_summary": budget_summary.model_dump(mode="json"),
-                },
+    try:
+        with session.begin():
+            experiment = enqueue(
+                session,
+                training_config,
+                current_user.sunet_id,
+                phase,
+                failed_experiment_id,
+                reason,
             )
-
-        training_config_unique_id = training_config.unique_id
-        duplicate_experiment_id = session.scalar(
-            select(ExperimentTable.id).where(
-                ExperimentTable.user_sunet_id == current_user.sunet_id,
-                ExperimentTable.training_config_unique_id == training_config_unique_id,
-            )
-        )
-        if duplicate_experiment_id is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="experiment already exists for this training config",
-            )
-
-        experiment = ExperimentTable(
-            user_sunet_id=current_user.sunet_id,
-            training_config_unique_id=training_config_unique_id,
-            training_config=training_config,
-            status=QueuedExperimentStatus(queued_at=now),
-        )
-        session.add(experiment)
-        session.flush()
-        session.add(
-            EventLogTable(
-                experiment_id=experiment.id, event_type=QueueEvent(), created_at=now
-            )
-        )
-
-    return SubmitResponse(
-        experiment_id=experiment.id,
-        budget_summary=budget_summary.with_reserved_runtime_seconds(
-            training_config.max_runtime_seconds
-        ),
-    )
+            budget_summary = compute_user_budget_summary(session, current_user.sunet_id)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(
+            status_code=getattr(exc, "status", 400), detail=str(exc)
+        ) from exc
+    return SubmitResponse(experiment_id=experiment.id, budget_summary=budget_summary)
 
 
 @router.get("/experiments", response_model=list[ExperimentResponse])
 def list_experiments(
     current_user: CurrentUserDep,
     session: SessionDep,
+    phase: str = "exploration",
 ) -> list[ExperimentResponse]:
     return [
         ExperimentResponse.from_experiment(experiment)
         for experiment in session.scalars(
             select(ExperimentTable)
-            .where(ExperimentTable.user_sunet_id == current_user.sunet_id)
-            .order_by(ExperimentTable.queued_at, ExperimentTable.id.desc())
+            .where(
+                ExperimentTable.user_sunet_id == current_user.sunet_id,
+                ExperimentTable.phase == phase,
+            )
+            .order_by(ExperimentTable.queued_at, ExperimentTable.id)
         )
     ]
 
@@ -125,11 +87,21 @@ def get_experiment(
     return ExperimentResponse.from_experiment(experiment)
 
 
-@router.get("/budget", response_model=BudgetSummary)
+@router.get("/budget", response_model=BudgetSummary | dict)
 def get_budget(
     current_user: CurrentUserDep,
     session: SessionDep,
-) -> BudgetSummary:
+    scope: str = "exploration",
+) -> BudgetSummary | dict:
+    if scope == "stages":
+        from cs336_scaling.budget import phase_budget_summary
+
+        try:
+            return phase_budget_summary(session)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if scope != "exploration":
+        raise HTTPException(status_code=400, detail="invalid budget scope")
     return compute_user_budget_summary(
         session=session,
         user_sunet_id=current_user.sunet_id,
@@ -163,6 +135,9 @@ def save_final_submission(
 ) -> FinalSubmissionResponse:
     now = utc_now()
     with session.begin():
+        from cs336_scaling.budget import lock_budget
+
+        lock_budget(session)
         session.execute(
             insert(FinalSubmissionTable)
             .values(

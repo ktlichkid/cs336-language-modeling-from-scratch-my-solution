@@ -8,29 +8,12 @@ from jax import Array
 from jax.core import AbstractValue
 from jaxtyping import Float, Int, PyTree, Shaped
 
-from cs336_scaling.utils import format_bytes
-
 
 def tree_rearrange[T: PyTree](tree: T, pattern: str, **axes_lengths: int) -> T:
     return jax.tree.map(
         lambda x: rearrange(x, pattern, **axes_lengths),
         tree,
     )
-
-
-def show_memory_analysis(f, *args, **kwargs) -> int:
-    compiled = f.lower(*args, **kwargs).compile()
-    analysis = compiled.memory_analysis()
-
-    estimated_memory = (
-        max(analysis.output_size_in_bytes, analysis.argument_size_in_bytes)
-        + analysis.temp_size_in_bytes
-    )
-    print(
-        f"Estimated memory usage for `{f.__qualname__}`: {format_bytes(estimated_memory)}",
-    )
-
-    return estimated_memory
 
 
 def _clean_gather_impl(

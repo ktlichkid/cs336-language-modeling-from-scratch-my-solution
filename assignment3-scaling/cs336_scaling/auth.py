@@ -4,7 +4,6 @@ from typing import Annotated
 from fastapi import Depends, Header, HTTPException, Request, status
 from sqlalchemy import select
 
-from cs336_scaling.config import settings_from_env
 from cs336_scaling.db import get_session_factory
 from cs336_scaling.db.tables import UserTable
 
@@ -40,13 +39,3 @@ def get_current_user(
 
 
 CurrentUserDep = Annotated[AuthenticatedUser, Depends(get_current_user)]
-
-
-def require_internal_key(
-    internal_key: Annotated[str | None, Header(alias="X-Internal-Key")] = None,
-) -> None:
-    if internal_key != settings_from_env().internal_api_key:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="invalid internal key",
-        )

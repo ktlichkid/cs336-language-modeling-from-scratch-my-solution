@@ -217,3 +217,7 @@ __marimo__/
 
 furu/
 logs/
+
+output/
+data/local/
+wandb/

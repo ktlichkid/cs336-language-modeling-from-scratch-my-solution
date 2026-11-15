@@ -1,811 +1,427 @@
-import math
+"""Content-verified, bounded local token data. No training or server imports."""
+
+import hashlib
 import random
-import shutil
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-import polars as pl
-from furu import Furu
-from huggingface_hub import HfApi
-from numpy.lib.format import open_memmap
-from transformers import AutoTokenizer
+from pydantic import Field
 
-from cs336_scaling.utils import tqdm_for_logger
-
-_LOCAL_RAW_TOKEN_DIR = Path("/tmp/rawotokendata")
-_LOCAL_FINAL_SHARD_DIR = Path("/tmp/final_dclm_shards")
+from cs336_scaling.schemas.base import FrozenForbidExtraModel
+from cs336_scaling.stable_hash import stable_json_hash
 
 
-def _close_memmap(arr: np.memmap | None) -> None:
-    if arr is None:
-        return
-
-    mmap_obj = getattr(arr, "_mmap", None)
-    if mmap_obj is not None:
-        mmap_obj.close()
+class Shard(FrozenForbidExtraModel):
+    path: str
+    tokens: int = Field(gt=0)
+    sha256: str
 
 
-@dataclass
-class TokenizedDCLMChunkResult:
-    tokens_path: Path
-    lengths_path: Path
-    n_sequences: int
-    n_tokens: int
-
-
-class ShuffledDCLMShardUrls(Furu[list[str]]):
-    repo_path: str = "mlfoundations/dclm-baseline-1.0-parquet"
+class Manifest(FrozenForbidExtraModel):
+    schema_version: int = 1
+    source: dict
+    tokenizer: dict
     seed: int = 67
-
-    def _create(self) -> list[str]:
-        files = HfApi().list_repo_files(self.repo_path, repo_type="dataset")
-        sorted_files = sorted([file for file in files if file.endswith(".parquet")])
-        rng = random.Random(self.seed)
-        shuffled_list = rng.sample(sorted_files, len(sorted_files))
-        return [f"hf://datasets/{self.repo_path}@main/{path}" for path in shuffled_list]
-
-
-class TokenizedDCLMChunk(Furu[TokenizedDCLMChunkResult]):
-    url: str
-    tokenizer_name: str = "NousResearch/Llama-2-7b-hf"
-
-    def _create(self) -> TokenizedDCLMChunkResult:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        assert self.tokenizer_name == "NousResearch/Llama-2-7b-hf", (
-            "right now, we are assuming the vocab fits in uint16. make sure to either switch from uint16 or use tokenizer with less than 65k tokens"
-        )
-
-        tokens_path = self.data_dir / "tokens.npy"
-        lengths_path = self.data_dir / "lengths.npy"
-
-        from transformers import TokenizersBackend
-
-        tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
-        assert isinstance(tokenizer, TokenizersBackend)
-
-        eos_token_id = tokenizer.eos_token_id
-        assert eos_token_id is not None, f"{self.tokenizer_name} has no eos_token_id"
-
-        self.logger.info(f"Reading parquet shard: {self.url}")
-        df = pl.read_parquet(self.url, columns=["text"])
-
-        tokenized = tokenizer(
-            df["text"].to_list(),
-            add_special_tokens=False,
-            return_attention_mask=False,
-        )["input_ids"]
-
-        lengths = np.fromiter(
-            (len(ids) + 1 for ids in tokenized), dtype=np.uint32, count=len(tokenized)
-        )
-        n_tokens = int(lengths.sum(dtype=np.uint64))
-
-        tokens = open_memmap(
-            tokens_path,
-            mode="w+",
-            dtype=np.uint16,
-            shape=(n_tokens,),
-        )
-        try:
-            write_pos = 0
-            for ids, seq_len in zip(tokenized, lengths, strict=True):
-                write_stop = write_pos + int(seq_len)
-                tokens[write_pos : write_stop - 1] = ids
-                tokens[write_stop - 1] = eos_token_id
-                write_pos = write_stop
-
-            assert write_pos == n_tokens
-            tokens.flush()
-        finally:
-            _close_memmap(tokens)
-
-        np.save(lengths_path, lengths)
-
-        return TokenizedDCLMChunkResult(
-            tokens_path=tokens_path,
-            lengths_path=lengths_path,
-            n_sequences=len(lengths),
-            n_tokens=n_tokens,
-        )
-
-
-@dataclass(frozen=True)
-class DCLMDataResult:
-    validation_filepath: Path
-    train_filepaths: list[Path]
-    n_train_tokens: int
-    n_validation_tokens: int
-    n_source_chunks: int
-
-
-@dataclass(frozen=True)
-class _LocalTokenizedChunk:
-    tokens_path: Path
-    lengths_path: Path
-    n_sequences: int
-    n_tokens: int
-
-
-@dataclass(frozen=True)
-class _ShardJob:
-    split: str
-    shard_idx: int
-    token_start: int
-    token_stop: int
-
-
-@dataclass(frozen=True)
-class _MaterializedShard:
-    split: str
-    shard_idx: int
-    local_path: Path
-    final_path: Path
-    n_tokens: int
-
-
-@dataclass(frozen=True)
-class _WrittenShard:
-    split: str
-    shard_idx: int
-    final_path: Path
-    n_tokens: int
-
-
-@dataclass(frozen=True)
-class _ShuffleRun:
-    run_idx: int
-    tokens_path: Path
-    lengths_path: Path
-    n_sequences: int
-    n_tokens: int
-
-
-class DCLMData(Furu[DCLMDataResult]):
-    tokens_per_chunk: int = 2**29  # this is 1GiB since uint16 is 2 bytes
-    total_tokens: int = 500_000_000_000
-    shuffled_dclm_urls: ShuffledDCLMShardUrls = field(
-        default_factory=ShuffledDCLMShardUrls
-    )
-    validation_tokens: int = 2**29
-    seed = 67
-    n_workers = 32
-    shuffle_run_target_bytes: int = 128 * 1024**3
-    merge_block_target_bytes: int = 1024**3
-
-    def _create(self) -> DCLMDataResult:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-
-        total_tokens_padded = (
-            math.ceil(self.total_tokens / self.tokens_per_chunk) * self.tokens_per_chunk
-        )
-
-        self.logger.info(f"making {total_tokens_padded} train tokens")
-
-        requested_tokens = total_tokens_padded + self.validation_tokens
-
-        self.logger.info(f"loading {requested_tokens} cached tokenized chunks")
-
-        source_chunks = self._load_cached_tokenized_chunks(requested_tokens)
-
-        local_chunks = self._copy_chunks_to_local_ssd(source_chunks)
-
-        shutil.rmtree(self._local_final_shard_dir, ignore_errors=True)
-        self._local_final_shard_dir.mkdir(parents=True, exist_ok=True)
-
-        train_jobs = self._make_shard_jobs(
-            split="train", token_start=0, n_tokens=total_tokens_padded
-        )
-        validation_jobs = self._make_shard_jobs(
-            split="validation",
-            token_start=total_tokens_padded,
-            n_tokens=self.validation_tokens,
-            max_shard_tokens=self.validation_tokens,
-        )
-
-        split_widths = {
-            "train": len(str(max(0, len(train_jobs) - 1))),
-            "validation": len(str(max(0, len(validation_jobs) - 1))),
-        }
-
-        materialized = self._write_shuffled_final_shards(
-            local_chunks=local_chunks,
-            jobs=[*train_jobs, *validation_jobs],
-            split_widths=split_widths,
-        )
-
-        written = self._copy_materialized_shards_to_data_dir(materialized)
-
-        train_filepaths = [
-            shard.final_path
-            for shard in sorted(written, key=lambda shard: shard.shard_idx)
-            if shard.split == "train"
-        ]
-        validation_filepaths = [
-            shard.final_path
-            for shard in sorted(written, key=lambda shard: shard.shard_idx)
-            if shard.split == "validation"
-        ]
-        assert len(validation_filepaths) == 1
-
-        return DCLMDataResult(
-            validation_filepath=validation_filepaths[0],
-            train_filepaths=train_filepaths,
-            n_train_tokens=sum(
-                shard.n_tokens for shard in written if shard.split == "train"
-            ),
-            n_validation_tokens=sum(
-                shard.n_tokens for shard in written if shard.split == "validation"
-            ),
-            n_source_chunks=len(source_chunks),
-        )
-
-    def _load_cached_tokenized_chunks(
-        self,
-        requested_tokens: int,
-    ) -> list[TokenizedDCLMChunkResult]:
-        chunks: list[TokenizedDCLMChunkResult] = []
-        n_tokens = 0
-
-        for i, url in enumerate(self.shuffled_dclm_urls.load_or_create()):
-            chunk = TokenizedDCLMChunk(url=url).try_load()
-            assert chunk is not None, f"missing cached tokenized DCLM chunk for {url}"
-
-            chunks.append(chunk)
-            n_tokens += int(chunk.n_tokens)
-
-            if n_tokens >= requested_tokens:
-                break
-
-            if i % 500 == 0:
-                i += 1
-                self.logger.info(f"seen {i=} chunks and {n_tokens=:_}")
-
-        assert n_tokens >= requested_tokens, (
-            f"found {n_tokens:,} cached tokens, need {requested_tokens:,}"
-        )
-        return chunks
-
-    def _copy_chunks_to_local_ssd(
-        self,
-        chunks: list[TokenizedDCLMChunkResult],
-    ) -> list[_LocalTokenizedChunk]:
-        self.logger.info(
-            f"Copying {len(chunks) * 2:,} tokenized files from Modal volume "
-            f"to {_LOCAL_RAW_TOKEN_DIR}"
-        )
-
-        shutil.rmtree(_LOCAL_RAW_TOKEN_DIR, ignore_errors=True)
-        _LOCAL_RAW_TOKEN_DIR.mkdir(parents=True, exist_ok=True)
-
-        local_chunks: list[_LocalTokenizedChunk | None] = [None] * len(chunks)
-
-        with tqdm_for_logger(
-            self.logger,
-            desc="Copying tokenized files to local SSD",
-            total=len(chunks) * 2,
-            unit="file",
-        ) as progress:
-            with ThreadPoolExecutor(max_workers=self.n_workers) as executor:
-                futures = {
-                    executor.submit(self._copy_one_chunk_to_local_ssd, idx, chunk): idx
-                    for idx, chunk in enumerate(chunks)
-                }
-
-                for future in as_completed(futures):
-                    local_chunks[futures[future]] = future.result()
-                    progress.update(2)
-
-        self.logger.info(f"Copied {len(chunks) * 2:,} tokenized files to local SSD")
-
-        assert all(chunk is not None for chunk in local_chunks)
-        return [chunk for chunk in local_chunks if chunk is not None]
-
-    def _copy_one_chunk_to_local_ssd(
-        self,
-        idx: int,
-        chunk: TokenizedDCLMChunkResult,
-    ) -> _LocalTokenizedChunk:
-        dst_dir = _LOCAL_RAW_TOKEN_DIR / f"chunk_{idx:06d}"
-        dst_dir.mkdir(parents=True, exist_ok=True)
-
-        tokens_path = dst_dir / "tokens.npy"
-        lengths_path = dst_dir / "lengths.npy"
-
-        shutil.copy2(chunk.tokens_path, tokens_path)
-        shutil.copy2(chunk.lengths_path, lengths_path)
-
-        return _LocalTokenizedChunk(
-            tokens_path=tokens_path,
-            lengths_path=lengths_path,
-            n_sequences=chunk.n_sequences,
-            n_tokens=chunk.n_tokens,
-        )
-
-    def _make_shard_jobs(
-        self,
-        split: str,
-        token_start: int,
-        n_tokens: int,
-        max_shard_tokens: int | None = None,
-    ) -> list[_ShardJob]:
-        shard_tokens = max_shard_tokens or self.tokens_per_chunk
-        n_shards = math.ceil(n_tokens / shard_tokens)
-
-        return [
-            _ShardJob(
-                split=split,
-                shard_idx=shard_idx,
-                token_start=token_start + shard_idx * shard_tokens,
-                token_stop=min(
-                    token_start + (shard_idx + 1) * shard_tokens,
-                    token_start + n_tokens,
-                ),
-            )
-            for shard_idx in range(n_shards)
-        ]
-
-    def _write_shuffled_final_shards(
-        self,
-        local_chunks: list[_LocalTokenizedChunk],
-        jobs: list[_ShardJob],
-        split_widths: dict[str, int],
-    ) -> list[_MaterializedShard]:
-        self.logger.info(
-            f"Writing {len(jobs):,} final DCLM shards to {self._local_final_shard_dir}"
-        )
-
-        runs_dir = self._local_final_shard_dir / "shuffle_runs"
-        runs_dir.mkdir(parents=True, exist_ok=True)
-
-        run_groups = self._make_shuffle_run_groups(local_chunks)
-        self.logger.info(
-            f"Building {len(run_groups):,} shuffled DCLM runs in {runs_dir} "
-            f"with a target size of {self.shuffle_run_target_bytes / 1024**3:.1f} GiB"
-        )
-
-        runs: list[_ShuffleRun] = []
-        try:
-            with tqdm_for_logger(
-                self.logger,
-                desc="Building shuffled DCLM runs on local SSD",
-                total=len(run_groups),
-                unit="run",
-            ) as progress:
-                for run_idx, chunks in enumerate(run_groups):
-                    runs.append(self._build_shuffle_run(run_idx, chunks, runs_dir))
-                    progress.update()
-
-            self.logger.info(
-                f"Removing local raw tokenized chunks from {_LOCAL_RAW_TOKEN_DIR}"
-            )
-            shutil.rmtree(_LOCAL_RAW_TOKEN_DIR, ignore_errors=True)
-
-            return self._merge_shuffle_runs_to_final_shards(
-                runs=runs,
-                jobs=jobs,
-                split_widths=split_widths,
-            )
-        finally:
-            shutil.rmtree(runs_dir, ignore_errors=True)
-
-    def _make_shuffle_run_groups(
-        self, chunks: list[_LocalTokenizedChunk]
-    ) -> list[list[_LocalTokenizedChunk]]:
-        target_tokens = max(
-            1, self.shuffle_run_target_bytes // np.dtype(np.uint16).itemsize
-        )
-        groups: list[list[_LocalTokenizedChunk]] = []
-        current: list[_LocalTokenizedChunk] = []
-        current_tokens = 0
-
-        for chunk in chunks:
-            if current and current_tokens + chunk.n_tokens > target_tokens:
-                groups.append(current)
-                current = []
-                current_tokens = 0
-
-            current.append(chunk)
-            current_tokens += chunk.n_tokens
-
-        if current:
-            groups.append(current)
-
-        return groups
-
-    def _build_shuffle_run(
-        self,
-        run_idx: int,
-        chunks: list[_LocalTokenizedChunk],
-        runs_dir: Path,
-    ) -> _ShuffleRun:
-        n_sequences = sum(chunk.n_sequences for chunk in chunks)
-        n_tokens = sum(chunk.n_tokens for chunk in chunks)
-        assert n_sequences > 0
-        assert n_tokens > 0
-
-        source_tokens = np.empty(n_tokens, dtype=np.uint16)
-        source_lengths = np.empty(n_sequences, dtype=np.uint32)
-
-        token_pos = 0
-        seq_pos = 0
-        for chunk in chunks:
-            tokens = self._load_npy_memmap(chunk.tokens_path)
-            lengths = self._load_npy_memmap(chunk.lengths_path)
-            try:
-                assert tokens.ndim == 1
-                assert tokens.dtype == np.uint16
-                assert lengths.ndim == 1
-                assert lengths.dtype == np.uint32
-                assert len(lengths) == chunk.n_sequences
-
-                next_token_pos = token_pos + chunk.n_tokens
-                next_seq_pos = seq_pos + chunk.n_sequences
-                source_tokens[token_pos:next_token_pos] = tokens[:]
-                source_lengths[seq_pos:next_seq_pos] = lengths[:]
-                token_pos = next_token_pos
-                seq_pos = next_seq_pos
-            finally:
-                self._close_memmap(tokens)
-                self._close_memmap(lengths)
-
-        assert token_pos == n_tokens
-        assert seq_pos == n_sequences
-
-        source_offsets = np.empty(n_sequences, dtype=np.uint64)
-        source_offsets[0] = 0
-        np.cumsum(source_lengths[:-1], dtype=np.uint64, out=source_offsets[1:])
-
-        rng = np.random.default_rng(self.seed + run_idx + 1)
-        shuffled_sequence_idxs = rng.permutation(n_sequences)
-
-        tokens_path = runs_dir / f"run_{run_idx:05d}.tokens.npy"
-        lengths_path = runs_dir / f"run_{run_idx:05d}.lengths.npy"
-        run_tokens = open_memmap(
-            tokens_path,
-            mode="w+",
-            dtype=np.uint16,
-            shape=(n_tokens,),
-        )
-        run_lengths = open_memmap(
-            lengths_path,
-            mode="w+",
-            dtype=np.uint32,
-            shape=(n_sequences,),
-        )
-
-        write_pos = 0
-        try:
-            for out_seq_idx, source_seq_idx in enumerate(shuffled_sequence_idxs):
-                seq_len = int(source_lengths[source_seq_idx])
-                source_start = int(source_offsets[source_seq_idx])
-                source_stop = source_start + seq_len
-                write_stop = write_pos + seq_len
-
-                run_tokens[write_pos:write_stop] = source_tokens[
-                    source_start:source_stop
-                ]
-                run_lengths[out_seq_idx] = seq_len
-                write_pos = write_stop
-
-            assert write_pos == n_tokens
-            run_tokens.flush()
-            run_lengths.flush()
-        finally:
-            self._close_memmap(run_tokens)
-            self._close_memmap(run_lengths)
-
-        return _ShuffleRun(
-            run_idx=run_idx,
-            tokens_path=tokens_path,
-            lengths_path=lengths_path,
-            n_sequences=n_sequences,
-            n_tokens=n_tokens,
-        )
-
-    def _merge_shuffle_runs_to_final_shards(
-        self,
-        runs: list[_ShuffleRun],
-        jobs: list[_ShardJob],
-        split_widths: dict[str, int],
-    ) -> list[_MaterializedShard]:
-        run_tokens = [self._load_npy_memmap(run.tokens_path) for run in runs]
-        run_lengths = [self._load_npy_memmap(run.lengths_path) for run in runs]
-        remaining_sequences = np.asarray(
-            [run.n_sequences for run in runs], dtype=np.int64
-        )
-        remaining_tokens = np.asarray([run.n_tokens for run in runs], dtype=np.int64)
-        sequence_cursors = np.zeros(len(runs), dtype=np.int64)
-        sequence_token_cursors = np.zeros(len(runs), dtype=np.int64)
-        token_cursors = np.zeros(len(runs), dtype=np.int64)
-        rng = np.random.default_rng(self.seed)
-        materialized: list[_MaterializedShard] = []
-
-        try:
-            for tokens, lengths, run in zip(run_tokens, run_lengths, runs):
-                assert tokens.ndim == 1
-                assert tokens.dtype == np.uint16
-                assert lengths.ndim == 1
-                assert lengths.dtype == np.uint32
-                assert len(lengths) == run.n_sequences
-
-            with tqdm_for_logger(
-                self.logger,
-                desc="Writing final DCLM shards to local SSD",
-                total=len(jobs),
-                unit="shard",
-            ) as progress:
-                for job in jobs:
-                    materialized.append(
-                        self._write_one_shard_from_shuffle_runs(
-                            job=job,
-                            run_tokens=run_tokens,
-                            run_lengths=run_lengths,
-                            remaining_sequences=remaining_sequences,
-                            remaining_tokens=remaining_tokens,
-                            sequence_cursors=sequence_cursors,
-                            sequence_token_cursors=sequence_token_cursors,
-                            token_cursors=token_cursors,
-                            rng=rng,
-                            filename_width=split_widths[job.split],
-                        )
-                    )
-                    progress.update()
-
-            return materialized
-        finally:
-            for tokens in run_tokens:
-                self._close_memmap(tokens)
-            for lengths in run_lengths:
-                self._close_memmap(lengths)
-
-    def _write_one_shard_from_shuffle_runs(
-        self,
-        job: _ShardJob,
-        run_tokens: list[np.memmap],
-        run_lengths: list[np.memmap],
-        remaining_sequences: np.ndarray,
-        remaining_tokens: np.ndarray,
-        sequence_cursors: np.ndarray,
-        sequence_token_cursors: np.ndarray,
-        token_cursors: np.ndarray,
-        rng: np.random.Generator,
-        filename_width: int,
-    ) -> _MaterializedShard:
-        final_path = (
-            self.data_dir / job.split / f"{job.shard_idx:0{filename_width}d}.npy"
-        )
-        local_split_dir = self._local_final_shard_dir / job.split
-        local_split_dir.mkdir(parents=True, exist_ok=True)
-        local_path = local_split_dir / final_path.name
-        target_tokens = job.token_stop - job.token_start
-
-        out = open_memmap(
-            local_path,
-            mode="w+",
-            dtype=np.uint16,
-            shape=(target_tokens,),
-        )
-
-        try:
-            write_pos = 0
-
-            while write_pos < target_tokens and int(remaining_sequences.sum()) > 0:
-                for run_idx, sequence_count in self._sample_run_blocks(
-                    rng=rng,
-                    remaining_sequences=remaining_sequences,
-                    remaining_tokens=remaining_tokens,
-                ):
-                    if write_pos >= target_tokens:
-                        break
-
-                    tokens_written = self._copy_sequence_block_from_shuffle_run(
-                        out=out,
-                        out_start=write_pos,
-                        max_out_tokens=target_tokens - write_pos,
-                        run_idx=run_idx,
-                        max_sequences=sequence_count,
-                        run_tokens=run_tokens,
-                        run_lengths=run_lengths,
-                        remaining_sequences=remaining_sequences,
-                        remaining_tokens=remaining_tokens,
-                        sequence_cursors=sequence_cursors,
-                        sequence_token_cursors=sequence_token_cursors,
-                        token_cursors=token_cursors,
-                    )
-                    write_pos += tokens_written
-
-            if write_pos != target_tokens:
-                raise RuntimeError(
-                    f"wrote {write_pos:,} tokens for {job.split} shard {job.shard_idx}; "
-                    f"expected {target_tokens:,}"
-                )
-
-            out.flush()
-        finally:
-            self._close_memmap(out)
-
-        return _MaterializedShard(
-            split=job.split,
-            shard_idx=job.shard_idx,
-            local_path=local_path,
-            final_path=final_path,
-            n_tokens=write_pos,
-        )
-
-    def _sample_run_blocks(
-        self,
-        rng: np.random.Generator,
-        remaining_sequences: np.ndarray,
-        remaining_tokens: np.ndarray,
-    ) -> list[tuple[int, int]]:
-        total_sequences = int(remaining_sequences.sum())
-        assert total_sequences > 0
-
-        total_tokens = int(remaining_tokens.sum())
-        avg_tokens_per_sequence = max(1, math.ceil(total_tokens / total_sequences))
-        block_tokens = max(
-            1, self.merge_block_target_bytes // np.dtype(np.uint16).itemsize
-        )
-        block_sequences = min(
-            total_sequences,
-            max(1, block_tokens // avg_tokens_per_sequence),
-        )
-
-        active = np.flatnonzero(remaining_sequences > 0)
-        counts = self._sample_counts_without_replacement(
-            rng=rng,
-            colors=remaining_sequences[active],
-            n=block_sequences,
-        )
-        assert int(counts.sum()) == block_sequences
-
-        block_idxs = np.flatnonzero(counts > 0)
-        rng.shuffle(block_idxs)
-        return [(int(active[idx]), int(counts[idx])) for idx in block_idxs]
-
-    def _sample_counts_without_replacement(
-        self,
-        rng: np.random.Generator,
-        colors: np.ndarray,
-        n: int,
-    ) -> np.ndarray:
-        colors = np.asarray(colors, dtype=np.int64)
-        out = np.zeros_like(colors)
-        if len(colors) == 0:
-            return out
-
-        remaining_total = int(colors.sum())
-        remaining_draw = int(n)
-
-        for i in range(len(colors) - 1):
-            if remaining_draw == 0:
-                break
-
-            ngood = int(colors[i])
-            draw = int(
-                rng.hypergeometric(
-                    ngood=ngood,
-                    nbad=remaining_total - ngood,
-                    nsample=remaining_draw,
-                )
-            )
-            out[i] = draw
-            remaining_total -= ngood
-            remaining_draw -= draw
-
-        out[-1] = remaining_draw
-        return out
-
-    def _copy_sequence_block_from_shuffle_run(
-        self,
-        out: np.memmap,
-        out_start: int,
-        max_out_tokens: int,
-        run_idx: int,
-        max_sequences: int,
-        run_tokens: list[np.memmap],
-        run_lengths: list[np.memmap],
-        remaining_sequences: np.ndarray,
-        remaining_tokens: np.ndarray,
-        sequence_cursors: np.ndarray,
-        sequence_token_cursors: np.ndarray,
-        token_cursors: np.ndarray,
-    ) -> int:
-        assert max_out_tokens > 0
-        assert max_sequences > 0
-
-        seq_cursor = int(sequence_cursors[run_idx])
-        seq_token_cursor = int(sequence_token_cursors[run_idx])
-        sequence_count = min(max_sequences, int(remaining_sequences[run_idx]))
-        assert sequence_count > 0
-
-        lengths = np.asarray(
-            run_lengths[run_idx][seq_cursor : seq_cursor + sequence_count],
-            dtype=np.int64,
-        )
-        assert len(lengths) == sequence_count
-        assert np.all(lengths > 0)
-
-        if seq_token_cursor:
-            lengths[0] -= seq_token_cursor
-            assert lengths[0] > 0
-
-        cumulative_tokens = np.cumsum(lengths, dtype=np.int64)
-        consumed_tokens = min(int(cumulative_tokens[-1]), max_out_tokens)
-        assert consumed_tokens > 0
-
-        token_start = int(token_cursors[run_idx])
-        token_stop = token_start + consumed_tokens
-        out[out_start : out_start + consumed_tokens] = run_tokens[run_idx][
-            token_start:token_stop
-        ]
-
-        token_cursors[run_idx] += consumed_tokens
-        remaining_tokens[run_idx] -= consumed_tokens
-
-        completed_sequences = int(
-            np.searchsorted(cumulative_tokens, consumed_tokens, side="right")
-        )
-        if completed_sequences == 0:
-            sequence_token_cursors[run_idx] += consumed_tokens
-        else:
-            sequence_cursors[run_idx] += completed_sequences
-            remaining_sequences[run_idx] -= completed_sequences
-            completed_tokens = int(cumulative_tokens[completed_sequences - 1])
-            sequence_token_cursors[run_idx] = consumed_tokens - completed_tokens
-
-        assert remaining_tokens[run_idx] >= 0
-        assert remaining_sequences[run_idx] >= 0
-        return consumed_tokens
-
-    def _copy_materialized_shards_to_data_dir(
-        self, materialized: list[_MaterializedShard]
-    ) -> list[_WrittenShard]:
-        self.logger.info(
-            f"Copying {len(materialized):,} final DCLM shards from "
-            f"{self._local_final_shard_dir} to {self.data_dir}"
-        )
-
-        written: list[_WrittenShard] = []
-        with tqdm_for_logger(
-            self.logger,
-            desc="Copying final DCLM shards",
-            total=len(materialized),
-            unit="shard",
-        ) as progress:
-            with ThreadPoolExecutor(max_workers=self.n_workers) as executor:
-                futures = [
-                    executor.submit(self._copy_one_materialized_shard, shard)
-                    for shard in materialized
-                ]
-
-                for future in as_completed(futures):
-                    written.append(future.result())
-                    progress.update()
-
-        return written
-
-    def _copy_one_materialized_shard(self, shard: _MaterializedShard) -> _WrittenShard:
-        shard.final_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(shard.local_path, shard.final_path)
-
-        return _WrittenShard(
-            split=shard.split,
-            shard_idx=shard.shard_idx,
-            final_path=shard.final_path,
-            n_tokens=shard.n_tokens,
-        )
+    vocab_size: int = Field(gt=0, le=65536)
+    eos_token_id: int = Field(ge=0)
+    dtype: str = "uint16"
+    splits: dict[str, list[Shard]]
+    metadata: dict = Field(default_factory=dict)
 
     @property
-    def _local_final_shard_dir(self) -> Path:
-        return _LOCAL_FINAL_SHARD_DIR / self.artifact_hash
+    def identity(self):
+        return stable_json_hash(self.model_dump(mode="json"))
 
-    def _load_npy_memmap(self, path: Path) -> np.memmap:
-        arr = np.load(path, mmap_mode="r")
-        assert isinstance(arr, np.memmap)
-        return arr
 
-    def _close_memmap(self, arr: np.memmap | None) -> None:
-        _close_memmap(arr)
+def sha256_file(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class TokenData:
+    def __init__(self, path: Path, verify=True):
+        self.path = Path(path).resolve()
+        self.manifest = Manifest.model_validate_json(self.path.read_text())
+        if self.manifest.schema_version != 1 or self.manifest.dtype != "uint16":
+            raise ValueError("unsupported manifest format")
+        if self.manifest.eos_token_id >= self.manifest.vocab_size:
+            raise ValueError("invalid EOS")
+        self.arrays = {}
+        self.ends = {}
+        for split, shards in self.manifest.splits.items():
+            arrays = []
+            for shard in shards:
+                p = (self.path.parent / shard.path).resolve()
+                if not p.is_relative_to(self.path.parent):
+                    raise ValueError("shard path escapes dataset directory")
+                if verify and sha256_file(p) != shard.sha256:
+                    raise ValueError(f"checksum mismatch: {p}")
+                a = np.load(p, mmap_mode="r", allow_pickle=False)
+                if a.ndim != 1 or a.dtype != np.uint16 or len(a) != shard.tokens:
+                    raise ValueError(f"invalid shard: {p}")
+                if verify:
+                    for i in range(0, len(a), 2**20):
+                        if int(a[i : i + 2**20].max()) >= self.manifest.vocab_size:
+                            raise ValueError("token ID exceeds vocabulary")
+                arrays.append(a)
+            self.arrays[split] = arrays
+            self.ends[split] = np.cumsum([len(a) for a in arrays])
+
+    def capacity(self, split):
+        ends = self.ends.get(split, [])
+        return int(ends[-1]) - 1 if len(ends) else -1
+
+    def require(self, split, tokens):
+        if self.capacity(split) < tokens:
+            raise ValueError(
+                f"{split} requires {tokens}+1 source tokens; available {self.capacity(split) + 1}"
+            )
+
+    def read(self, split, start, count):
+        self.require(split, start + count - 1)
+        if start < 0 or count < 1:
+            raise ValueError("invalid token range")
+        out = np.empty(count, dtype=np.int32)
+        ends = self.ends[split]
+        pos = 0
+        while pos < count:
+            index = int(np.searchsorted(ends, start, side="right"))
+            base = int(ends[index - 1]) if index else 0
+            n = min(count - pos, int(ends[index]) - start)
+            out[pos : pos + n] = self.arrays[split][index][
+                start - base : start - base + n
+            ]
+            start += n
+            pos += n
+        return out
+
+    def batch(self, split, start, sequences, seq_len=512):
+        values = self.read(split, start, sequences * seq_len + 1)
+        return (
+            values[:-1].reshape(sequences, seq_len),
+            values[1:].reshape(sequences, seq_len),
+        )
+
+
+def document_split(text):
+    normalized = " ".join(text.split())
+    value = int(hashlib.sha256(normalized.encode()).hexdigest(), 16) % 1000
+    return "validation" if value == 0 else "final_holdout" if value == 1 else "train"
+
+
+def prepare(
+    output,
+    documents,
+    tokenizer,
+    source,
+    tokenizer_info,
+    targets,
+    shard_tokens=2**22,
+):
+    """Bounded write; new output only. Same document stream yields the same prefixes."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    writers, counts, splits, positions = {}, {}, {}, {}
+    for split in targets:
+        counts[split], positions[split], splits[split] = 0, 0, []
+    skipped = 0
+
+    def flush(split):
+        writer, path = writers.pop(split)
+        size = positions[split]
+        writer.flush()
+        del writer
+        if size < shard_tokens:
+            old = np.load(path, mmap_mode="r")
+            temp = path.with_suffix(".partial.npy")
+            np.save(temp, old[:size])
+            del old
+            temp.replace(path)
+        splits[split].append(
+            Shard(path=path.name, tokens=size, sha256=sha256_file(path))
+        )
+        positions[split] = 0
+
+    for text in documents:
+        if not text or not text.strip():
+            continue
+        if len(text.encode()) > 16 * 1024**2:
+            skipped += 1
+            continue
+        split = document_split(text)
+        remaining = targets[split] + 1 - counts[split]
+        if remaining <= 0:
+            continue
+        ids = tokenizer(text) + [tokenizer_info["eos_token_id"]]
+        if ids and (min(ids) < 0 or max(ids) >= tokenizer_info["vocab_size"]):
+            raise ValueError("token ID exceeds configured vocabulary")
+        ids = ids[:remaining]
+        offset = 0
+        while offset < len(ids):
+            if split not in writers:
+                path = output / f"{split}-{len(splits[split]):05}.npy"
+                writers[split] = (
+                    np.lib.format.open_memmap(
+                        path, mode="w+", dtype=np.uint16, shape=(shard_tokens,)
+                    ),
+                    path,
+                )
+            n = min(shard_tokens - positions[split], len(ids) - offset)
+            writers[split][0][positions[split] : positions[split] + n] = ids[
+                offset : offset + n
+            ]
+            positions[split] += n
+            counts[split] += n
+            offset += n
+            if positions[split] == shard_tokens:
+                flush(split)
+        if all(counts[k] >= targets[k] + 1 for k in targets):
+            break
+    for split in list(writers):
+        flush(split)
+    if any(counts[k] < targets[k] + 1 for k in targets):
+        raise ValueError(f"insufficient source data: {counts}; targets: {targets}")
+    manifest = Manifest(
+        source=source,
+        tokenizer=tokenizer_info,
+        vocab_size=tokenizer_info["vocab_size"],
+        eos_token_id=tokenizer_info["eos_token_id"],
+        splits=splits,
+        metadata={
+            "skipped_large_documents": skipped,
+            "split_rule": "normalized-content-sha256-mod1000",
+            "targets": targets,
+            "order": "seed67-source-files-then-rows",
+        },
+    )
+    from cs336_scaling.utils import atomic_json
+
+    atomic_json(output / "manifest.json", manifest.model_dump(mode="json"))
+    return output / "manifest.json"
+
+
+def prepare_data(options):
+    from transformers import AutoTokenizer
+    import pyarrow.parquet as pq
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi()
+    tokenizer_revision = api.model_info(
+        options["tokenizer"], revision=options.get("tokenizer_revision", "main")
+    ).sha
+    tokenizer = AutoTokenizer.from_pretrained(
+        options["tokenizer"], revision=tokenizer_revision
+    )
+    repo = "mlfoundations/dclm-baseline-1.0-parquet"
+    files = list(options.get("source_files", []))
+    revision = options.get("dataset_revision", "main")
+    if not files:
+        revision = api.dataset_info(repo, revision=revision).sha
+        files = sorted(
+            p
+            for p in api.list_repo_files(repo, repo_type="dataset", revision=revision)
+            if p.endswith(".parquet")
+        )
+    else:
+        files = sorted(str(Path(p).resolve()) for p in files)
+    # Match the assignment's ShuffledDCLMShardUrls (sample, not shuffle).
+    files = random.Random(67).sample(files, len(files))
+
+    def documents():
+        for filename in files:
+            path = (
+                filename
+                if options.get("source_files")
+                else hf_hub_download(
+                    repo, filename, repo_type="dataset", revision=revision
+                )
+            )
+            for batch in pq.ParquetFile(path).iter_batches(
+                batch_size=1, columns=["text"]
+            ):
+                yield from batch.column(0).to_pylist()
+
+    result = prepare(
+        Path(options["destination"]),
+        documents(),
+        lambda text: tokenizer(
+            text, add_special_tokens=False, return_attention_mask=False
+        )["input_ids"],
+        source={
+            "dataset": repo if not options.get("source_files") else "local-parquet",
+            "revision": revision,
+            "files": files,
+            "local_checksums": {f: sha256_file(f) for f in files}
+            if options.get("source_files")
+            else {},
+        },
+        tokenizer_info={
+            "name": options["tokenizer"],
+            "revision": tokenizer_revision,
+            "eos_token_id": tokenizer.eos_token_id,
+            "vocab_size": len(tokenizer),
+        },
+        targets={
+            "train": options["train_tokens"],
+            "validation": 2**18,
+            "final_holdout": 2**20,
+        },
+    )
+    return result
+
+
+def prepare_main():
+    import argparse
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--max-wall-seconds", type=float, default=3600)
+    p.add_argument("--contingency-from")
+    p.add_argument("--train-tokens", type=int, default=2**24)
+    p.add_argument("--destination", type=Path, required=True)
+    p.add_argument(
+        "--dataset-revision",
+        default="main",
+        help="optional dataset version (default: main)",
+    )
+    p.add_argument("--tokenizer", default="NousResearch/Llama-2-7b-hf")
+    p.add_argument(
+        "--tokenizer-revision",
+        default="main",
+        help="optional tokenizer version (default: main)",
+    )
+    p.add_argument("--source-files", nargs="*", default=[])
+    args = p.parse_args()
+    if args.train_tokens <= 0:
+        p.error("token target must be positive")
+    options = vars(args).copy()
+    options["destination"] = str(args.destination.resolve())
+    print(supervise_preparation(options).resolve())
+
+
+def supervise_preparation(options):
+    import subprocess
+    import sys
+    import time
+    import signal
+    from sqlalchemy import select
+    from cs336_scaling.config import settings_from_env
+    from cs336_scaling.db import init_db, get_session_factory
+    from cs336_scaling.db.tables import UserTable, BudgetOperationTable
+    from cs336_scaling.budget import reserve_operation, settle_operation
+    from cs336_scaling.scheduler.dispatch_loop import terminate, fail_interrupted_runs
+    from cs336_scaling.utils import file_lock, atomic_json
+
+    settings = settings_from_env()
+    init_db()
+    factory = get_session_factory()
+    with file_lock(settings.gpu_lock) as lock:
+        fail_interrupted_runs()
+        with factory.begin() as session:
+            users = list(session.scalars(select(UserTable)))
+            if len(users) != 1:
+                raise ValueError("initialize exactly one local user first")
+            phase = "preparation"
+            source_id = options.get("contingency_from")
+            if source_id:
+                source = session.get(BudgetOperationTable, source_id)
+                if not source or source.kind != "data" or source.status != "failed":
+                    raise ValueError("contingency requires a failed data operation")
+                original = source.details["options"]
+                if any(
+                    options[k] != original[k]
+                    for k in (
+                        "train_tokens",
+                        "tokenizer",
+                        "dataset_revision",
+                        "tokenizer_revision",
+                        "source_files",
+                    )
+                ):
+                    raise ValueError(
+                        "contingency must reuse failed data options with a new destination"
+                    )
+                phase = "contingency"
+            operation = reserve_operation(
+                session,
+                users[0].sunet_id,
+                phase,
+                options["max_wall_seconds"],
+                kind="data",
+                details={"options": options},
+            )
+            operation.status = "running"
+            oid = operation.id
+            wall_limit = operation.reserved_seconds
+        output = settings.output_dir / "preparation" / oid
+        started = time.monotonic()
+        process = None
+        error = None
+
+        def stop(signum, frame):
+            raise KeyboardInterrupt
+
+        old_handler = signal.signal(signal.SIGTERM, stop)
+        try:
+            atomic_json(output / "task.json", options)
+            with (
+                (output / "stdout.log").open("w") as stdout,
+                (output / "stderr.log").open("w") as stderr,
+            ):
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "cs336_scaling.tokenized_data",
+                        "--worker-task",
+                        str(output / "task.json"),
+                    ],
+                    stdout=stdout,
+                    stderr=stderr,
+                    start_new_session=True,
+                    pass_fds=(lock.fileno(),),
+                )
+                print(f"Preparation {oid}: {output}", flush=True)
+                try:
+                    process.wait(timeout=wall_limit - 10)
+                except subprocess.TimeoutExpired:
+                    raise TimeoutError("preparation wall budget exceeded")
+                if process.returncode:
+                    raise RuntimeError(
+                        f"data worker failed; see {output / 'stderr.log'}"
+                    )
+        except BaseException as exc:
+            error = exc
+        finally:
+            signal.signal(signal.SIGTERM, old_handler)
+            if process:
+                terminate(process)
+            wall = time.monotonic() - started
+            with factory.begin() as session:
+                operation = session.get(BudgetOperationTable, oid, with_for_update=True)
+                settle_operation(
+                    session,
+                    operation,
+                    wall,
+                    failed=error is not None,
+                    details={"error": str(error) if error else None},
+                )
+            atomic_json(
+                output / "settled.json",
+                {"failed": error is not None, "end_to_end_seconds": wall},
+            )
+        if error:
+            raise error
+        return Path(options["destination"]) / "manifest.json"
+
+
+if __name__ == "__main__":
+    import sys
+    import json
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--worker-task":
+        prepare_data(json.loads(Path(sys.argv[2]).read_text()))
+    else:
+        prepare_main()

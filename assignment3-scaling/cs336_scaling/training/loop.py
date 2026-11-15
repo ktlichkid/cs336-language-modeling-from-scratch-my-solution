@@ -2,7 +2,6 @@ from functools import partial
 
 import equinox as eqx
 import jax
-import jax.numpy as jnp
 import optax
 from equinox import nn
 from jax import Array
@@ -52,9 +51,8 @@ def train_model(
 ) -> tuple[BasicCausalLM, eqx.nn.State, Array, optax.OptState]:
     """Inner training loop over pre-batched data.
 
-    ``train_data`` and ``data_weights`` must already carry a leading "steps" axis of length
-    ``training_config.optimizer_steps_per_eval``. The scan runs one optimizer step per
-    entry along that axis.
+    ``train_data`` has a bounded leading "steps" axis. Optimizer state is carried
+    across calls; evaluation boundaries are handled by the streaming runner.
     """
     optimizer = training_config.optimizer_config.build(training_config)
 
@@ -83,74 +81,12 @@ def train_model(
     return trained_model, state, losses, opt_state
 
 
-def val_model(
-    model: BasicCausalLM,
-    state: eqx.nn.State,
-    val_data: Batch[Array],
-) -> tuple[Array, eqx.nn.State]:
-    """Evaluate mean per-sequence loss over pre-batched ``val_data``.
+def val_model(model, state, batches):
+    """Compiled scan over a bounded group of equal-sized validation batches."""
+    import jax.numpy as jnp
 
-    ``val_data`` is rearranged into validation batches before scanning.
-    """
-    # Pre-populate the rotary cache so state is invariant inside the scan.
-    state = model.layers.self_attn.rotary.update_cache(
-        state, seq_len=val_data.sequence_length()
-    )
+    def accumulate(total, batch):
+        loss = sharded_sequence_loss(model, state, batch)
+        return total + loss.astype(jnp.float32), None
 
-    def accum_step(total_loss__total_count, batch_step: Batch[Array]):
-        total_loss, total_count = total_loss__total_count
-
-        mean_loss = sharded_sequence_loss(
-            model,
-            state,  # ty:ignore[too-many-positional-arguments]
-            batch_step,
-        )
-        batch_token_count = jnp.asarray(
-            batch_step.n_sequences(), dtype=total_count.dtype
-        )
-        return (
-            total_loss + mean_loss * batch_token_count,  # ty:ignore[unsupported-operator]
-            total_count + batch_token_count,
-        ), None
-
-    init = (jnp.array(0.0, dtype=jnp.float32), jnp.array(0.0, dtype=jnp.float32))
-    (total_loss, total_count), _ = jax.lax.scan(accum_step, init, val_data)
-
-    return total_loss / total_count, state
-
-
-class OuterLossResult(eqx.Module):
-    val_loss: Array
-    train_losses: Array
-    model: BasicCausalLM
-    state: nn.State
-    opt_state: optax.OptState
-
-
-@partial(
-    jax.jit,
-    static_argnames=("training_config",),
-)
-def outer_loss(
-    model: BasicCausalLM,
-    state: eqx.nn.State,
-    train_data: Batch[Array],
-    val_data: Batch[Array],
-    training_config: TrainingConfig,
-    opt_state: optax.OptState,
-) -> OuterLossResult:
-    trained_model, state, train_losses, opt_state = train_model(
-        model,
-        state=state,
-        train_data=train_data,
-        training_config=training_config,
-        opt_state=opt_state,
-    )
-    val_loss, state = val_model(trained_model, state, val_data)
-    return OuterLossResult(
-        val_loss=val_loss,
-        train_losses=train_losses,
-        model=trained_model,
-        state=state,
-        opt_state=opt_state,
-    )
+    return jax.lax.scan(accumulate, jnp.array(0.0, dtype=jnp.float32), batches)[0]

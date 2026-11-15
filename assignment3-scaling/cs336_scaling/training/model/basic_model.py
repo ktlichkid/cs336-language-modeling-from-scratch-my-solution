@@ -126,21 +126,12 @@ class BasicAttention(eqx.Module):
             lambda x: x.astype(value_state.dtype), (query_state, key_state)
         )
 
-        if jax.default_backend() == "cpu":
-            attention = jax.nn.dot_product_attention(
-                query=query_state,
-                key=key_state,
-                value=value_state,
-                is_causal=True,
-                implementation="xla",
-            )
-        else:
-            attention = fhog_dot_product_attention(
-                query=query_state,
-                key=key_state,
-                value=value_state,
-                is_causal=True,
-            )
+        attention = fhog_dot_product_attention(
+            query=query_state,
+            key=key_state,
+            value=value_state,
+            is_causal=True,
+        )
 
         attn_output = jax.vmap(self.o_proj)(
             attention.reshape(

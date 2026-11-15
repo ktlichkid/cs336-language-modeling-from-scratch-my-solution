@@ -602,10 +602,10 @@
   </div>
   <div class="settings">
     <label>API
-      <input id="apiUrl" type="url" placeholder="http://hyperturing.stanford.edu:8000" />
+      <input id="apiUrl" type="url" placeholder="http://127.0.0.1:8000" />
     </label>
     <label>Key
-      <input id="apiKey" type="password" class="short" placeholder="8-char ID" />
+      <input id="apiKey" type="password" class="short" placeholder="Local API key" />
     </label>
     <button id="saveSettingsBtn">Save</button>
     <button id="refreshBtn" class="primary">Refresh</button>
@@ -616,7 +616,7 @@
 
 <div id="toast-container"></div>
 
-<main>
+<main><section class="card"><h2>Stage wall budgets (seconds)</h2><pre id="phaseBudgets">Refresh to load</pre></section>
   <section class="metrics" aria-label="Overview">
     <div class="metric">
       <div class="label">Experiments</div>
@@ -658,6 +658,7 @@
   <section class="card" id="experimentsCard">
     <div class="card-header">
       <h2>Experiments</h2>
+<select id="phaseFilter"><option>exploration</option><option>preparation</option><option>robustness</option><option>contingency</option><option>final</option></select>
       <div class="actions">
         <button class="primary" id="newExperimentBtn">+ New experiment</button>
       </div>
@@ -753,7 +754,10 @@
 <dialog id="submitDialog">
   <form method="dialog">
     <div class="dialog-head">
-      <h3 id="submitDialogTitle">Submit experiment</h3>
+      <label>Phase <select id="submissionPhase"><option>exploration</option><option>preparation</option><option>robustness</option><option>contingency</option></select></label>
+<label>Failed experiment (contingency) <input id="failedExperiment" type="number" min="1"></label>
+<label>Contingency reason <input id="contingencyReason"></label>
+<h3 id="submitDialogTitle">Submit experiment</h3>
       <button type="button" id="submitDialogClose">✕</button>
     </div>
     <div class="dialog-body">
@@ -787,7 +791,7 @@ const LS = {
   status: "expdash.statusFilter",
   sort:   "expdash.sort",
 };
-const DEFAULT_URL = "http://hyperturing.stanford.edu:8000";
+const DEFAULT_URL = "http://127.0.0.1:8000";
 
 const state = {
   apiUrl: localStorage.getItem(LS.url) || DEFAULT_URL,
@@ -885,9 +889,19 @@ async function api(method, path, body) {
   return data;
 }
 
-const getBudget       = () => api("GET", "/budget");
-const submitExp       = (cfg) => api("POST", "/submit", cfg);
-const listExperiments = () => api("GET", "/experiments");
+const getBudget = async () => {
+  const budget = await api("GET", "/budget");
+  try { $("phaseBudgets").textContent = JSON.stringify(await api("GET", "/budget?scope=stages"), null, 2); }
+  catch (e) { $("phaseBudgets").textContent = e.message; }
+  return budget;
+};
+const submitExp = (cfg) => {
+ const query = new URLSearchParams({phase: $("submissionPhase").value});
+ if ($("failedExperiment").value) query.set("failed_experiment_id", $("failedExperiment").value);
+ if ($("contingencyReason").value) query.set("reason", $("contingencyReason").value);
+ return api("POST", `/submit?${query}`, cfg);
+};
+const listExperiments = () => api("GET", `/experiments?phase=${$("phaseFilter").value}`);
 const getExperiment   = (id) => api("GET", `/experiment/${id}`);
 const setFinal        = (submission) => api("POST", "/final_submission", submission);
 const getFinal        = () => api("GET", "/final_submission");
@@ -1547,6 +1561,7 @@ function init() {
     toast("Settings saved.", "success", 2500);
     refresh();
   });
+  $("phaseFilter").addEventListener("change", refresh);
   $("refreshBtn").addEventListener("click", refresh);
   $("autoRefresh").addEventListener("change", (ev) => {
     localStorage.setItem(LS.auto, ev.target.checked ? "1" : "0");
@@ -1637,8 +1652,8 @@ function init() {
   if ($("autoRefresh").checked) startAutoRefresh();
 
   if (!state.apiKey) {
-    setConnection("Enter your API URL and 8-character key, then click Save.");
-    toast("Set your API URL and 8-character key, then click Save.", "info", 8000);
+    setConnection("Enter your API URL and local API key, then click Save.");
+    toast("Set your API URL and local API key, then click Save.", "info", 8000);
   } else {
     refresh();
   }

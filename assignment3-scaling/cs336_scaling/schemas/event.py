@@ -24,43 +24,7 @@ class FailedEvent(FrozenForbidExtraModel):
     log_type: Literal["failed"] = "failed"
 
 
-class RunStartedEvent(FrozenForbidExtraModel):
-    run_id: str
-    wandb_path: str | None
-    log_type: Literal["run_started"] = "run_started"
-
-
-class ValidationLossEvent(FrozenForbidExtraModel):
-    run_id: str
-    val_losses: list[float]
-    log_type: Literal["validation_loss"] = "validation_loss"
-
-
-class RunHeartbeatEvent(FrozenForbidExtraModel):
-    run_id: str
-    elapsed_seconds: float
-    log_type: Literal["run_heartbeat"] = "run_heartbeat"
-
-
-class PreemptedEvent(FrozenForbidExtraModel):
-    run_id: str
-    log_type: Literal["preempted"] = "preempted"
-
-
-type WorkerEvent = Annotated[
-    RunStartedEvent | ValidationLossEvent | RunHeartbeatEvent | PreemptedEvent,
-    Field(discriminator="log_type"),
-]
-
-
 type EventType = Annotated[
-    QueueEvent
-    | DispatchedEvent
-    | CompleteEvent
-    | FailedEvent
-    | RunStartedEvent
-    | ValidationLossEvent
-    | RunHeartbeatEvent
-    | PreemptedEvent,
+    QueueEvent | DispatchedEvent | CompleteEvent | FailedEvent,
     Field(discriminator="log_type"),
 ]
